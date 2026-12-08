@@ -24,6 +24,7 @@ blueprint:
     equivalent guidance.
 
     Version history:
+      * 5.3.0 - Off actions retry until every light reports off (up to `off_max_attempts`, default 10), sending turn-off only to lights still on; works for single-entity and multi-entity targets (the old check misread a single entity ID). A light still on after the last attempt is handed back to Adaptive Lighting so it keeps adapting. Secondary off actions use the same loop.
       * 5.2.2 - LedFx LED defaults: Small to Big, Purple, 25% brightness.
       * 5.2.1 - LedFx LED sync now re-applies when the LED colour or brightness changes, not only the effect.
       * 5.2.0 - Add optional LedFx support: while the LedFx light is on, the switch LED bars show an indefinite LED effect (cleared when it turns off, re-applied after secondary-lights notifications); LedFx on/off switch actions (default up_quintuple/down_quintuple), routed through an optional Effects Source Script.
@@ -249,6 +250,16 @@ blueprint:
               max: 100
               step: 1
               unit_of_measurement: '%'
+        off_max_attempts:
+          name: Turn-Off Attempts
+          description: Maximum number of turn-off attempts for an off action (primary and secondary lights). After each attempt SALSA waits up to 2 seconds for the lights to report off, then sends turn-off again only to the lights still on. Defaults to 10.
+          default: 10
+          selector:
+            number:
+              min: 1
+              max: 20
+              step: 1
+              mode: box
     secondary_lights:
       name: Secondary Light Selection (Optional)
       icon: mdi:lamp
@@ -563,6 +574,7 @@ variables:
   primary_lights_max_brightness: !input primary_lights_max_brightness
   primary_lights_min_brightness: !input primary_lights_min_brightness
   primary_lights_dim_step_pct: !input primary_lights_dim_step_pct
+  off_max_attempts: !input off_max_attempts
   primary_lights_adaptive_lighting_switches: !input primary_adaptive_lighting_switches
   secondary_lights: !input secondary_lights
   secondary_lights_adaptive_lighting_switches: !input secondary_adaptive_lighting_switches
@@ -723,36 +735,46 @@ action:
       - alias: action is in off_actions
         conditions: "{{ action in off_actions_list }}"
         sequence:
+          - variables:
+              off_lights: "{{ [primary_lights.entity_id] if primary_lights.entity_id is string else (primary_lights.entity_id | list) }}"
           - action: adaptive_lighting.set_manual_control
             data:
               manual_control: true
               lights:
-                "{{ primary_lights.entity_id }}"
-          - action: light.turn_off
-            target:
-              "{{ primary_lights }}"
-          - delay: "00:00:01"
-          - if:
-              - condition: template
-                value_template: >
-                  {% set lights_on = primary_lights.entity_id | map('states') | select('equalto', 'on') | list %}
-                  {{ lights_on | length > 0 }}
-            then:
-              - action: light.turn_off
-                target:
-                  "{{ primary_lights }}"
-          - wait_template: >
-              {% set lights_off = primary_lights.entity_id | map('states') | select('equalto', 'off') | list %}
-              {{ lights_off | length == primary_lights.entity_id | length }}
-            timeout: '00:00:10'
+                "{{ off_lights }}"
+          - alias: Turn off, then retry only the lights still on, until all report off
+            repeat:
+              sequence:
+                - action: light.turn_off
+                  target:
+                    entity_id: "{{ off_lights if repeat.first else (off_lights | select('is_state', 'on') | list) }}"
+                - wait_template: "{{ off_lights | select('is_state', 'on') | list | length == 0 }}"
+                  timeout: '00:00:02'
+              until: "{{ (off_lights | select('is_state', 'on') | list | length == 0) or repeat.index >= (off_max_attempts | int(10)) }}"
           - action: adaptive_lighting.set_manual_control
             data:
               manual_control: false
               lights:
-                "{{ primary_lights.entity_id }}"
+                "{{ off_lights }}"
           - action: switch.turn_on
             target:
               "{{ primary_lights_adaptive_lighting_switches }}"
+          - alias: Lights that never turned off go back to Adaptive Lighting so they keep adapting
+            if:
+              - condition: template
+                value_template: >
+                  {{ (off_lights | select('is_state', 'on') | list | length > 0)
+                     and primary_lights_adaptive_lighting_switches is mapping
+                     and (primary_lights_adaptive_lighting_switches.entity_id | default([]) | length > 0) }}
+            then:
+              - action: adaptive_lighting.apply
+                data:
+                  entity_id: "{{ primary_lights_adaptive_lighting_switches.entity_id }}"
+                  lights: "{{ off_lights | select('is_state', 'on') | list }}"
+                  adapt_brightness: true
+                  adapt_color: true
+                  prefer_rgb_color: "{{ enable_rgb_color }}"
+                  turn_on_lights: false
       - alias: action is in dim_up_actions
         conditions: "{{ action in dim_up_actions_list }}"
         sequence:
@@ -878,13 +900,17 @@ action:
                           manual_control: true
                           lights:
                             "{{ secondary_lights.entity_id }}"
-                  - action: light.turn_off
-                    target:
-                        "{{ secondary_lights }}"
-                  - wait_template: >
-                      {% set lights_off = secondary_lights.entity_id | map('states') | select('equalto', 'off') | list %}
-                      {{ lights_off | length == secondary_lights.entity_id | length }}
-                    timeout: '00:00:10'
+                  - variables:
+                      secondary_off_lights: "{{ [secondary_lights.entity_id] if secondary_lights.entity_id is string else (secondary_lights.entity_id | list) }}"
+                  - alias: Turn off, then retry only the lights still on, until all report off
+                    repeat:
+                      sequence:
+                        - action: light.turn_off
+                          target:
+                            entity_id: "{{ secondary_off_lights if repeat.first else (secondary_off_lights | select('is_state', 'on') | list) }}"
+                        - wait_template: "{{ secondary_off_lights | select('is_state', 'on') | list | length == 0 }}"
+                          timeout: '00:00:02'
+                      until: "{{ (secondary_off_lights | select('is_state', 'on') | list | length == 0) or repeat.index >= (off_max_attempts | int(10)) }}"
                   - if:
                       - condition: template
                         value_template: "{{ secondary_lights_adaptive_lighting_switches is not none and (secondary_lights_adaptive_lighting_switches | length > 0) }}"
@@ -893,10 +919,23 @@ action:
                         data:
                           manual_control: false
                           lights:
-                            "{{ secondary_lights.entity_id }}"
+                            "{{ secondary_off_lights }}"
                       - action: switch.turn_on
                         target:
                             "{{ secondary_lights_adaptive_lighting_switches }}"
+                      - alias: Lights that never turned off go back to Adaptive Lighting so they keep adapting
+                        if:
+                          - condition: template
+                            value_template: "{{ secondary_off_lights | select('is_state', 'on') | list | length > 0 }}"
+                        then:
+                          - action: adaptive_lighting.apply
+                            data:
+                              entity_id: "{{ secondary_lights_adaptive_lighting_switches.entity_id }}"
+                              lights: "{{ secondary_off_lights | select('is_state', 'on') | list }}"
+                              adapt_brightness: true
+                              adapt_color: true
+                              prefer_rgb_color: "{{ enable_rgb_color }}"
+                              turn_on_lights: false
         # TODO: I think mode and phase helpers could be removed. Maybe even automation reloaded? Could be a good opportunity to reset config...
       - alias: mode_helper_updated or phase_helper updated or automations reloaded
         conditions: "{{ trigger.id in ['mode_helper_updated', 'phase_helper_updated', 'automations_reloaded'] }}"
