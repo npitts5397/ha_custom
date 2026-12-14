@@ -1,28 +1,17 @@
 blueprint:
   name: "Live Update Notification"
-  description: >
-    Sends a persistent Android Live Update notification while a status-based
-    entity is active (appliances, EV charging, navigation, etc.).
-    Uses a chronometer (local phone countdown) for the live time display.
-    Running States is a catch-all residual — any state not in Interrupted,
-    Terminal, or Ignore is treated as active. Supports inclusion,
-    exclusion (-prefix), and match-all (blank) modes for Running States.
-    Fires a dismissable done notification on completion (or silently clears
-    if the done notification is disabled).
+  description: |
+    Sends a persistent Android Live Update notification while a status-based entity is active (appliances, EV charging, navigation, etc.). Uses a chronometer (local phone countdown) for the live time display. Running States is a catch-all residual — any state not in Interrupted, Terminal, or Ignore is treated as active. Supports inclusion, exclusion (-prefix), and match-all (blank) modes for Running States. Fires a dismissable done notification on completion (or silently clears if the done notification is disabled).
 
-    An optional Start Gate holds the notification back until a second entity
-    confirms the cycle really began (e.g. a car in Drive), for status sensors
-    that go active speculatively.
+    An optional Start Gate holds the notification back until a second entity confirms the cycle really began (e.g. a car in Drive), for status sensors that go active speculatively. Optional Park States on the same gate pause live updates once the gate entity has sat in a park state for a set time while the cycle is still active (e.g. a car parked with navigation still predicting a destination): the live notification is replaced by a quiet "updates paused" notice with the location and a map link, and live updates resume when the gate opens again.
 
-    Optional Park States on the same gate pause live updates once the gate
-    entity has sat in a park state for a set time while the cycle is still
-    active (e.g. a car parked with navigation still predicting a destination):
-    the live notification is replaced by a quiet "updates paused" notice with
-    the location and a map link, and live updates resume when the gate opens
-    again.
+    Example setups (state values match case-insensitively):
 
-    Sensor type reference:
-      LG Washer/Dryer — remaining_time: timestamp, total_time: minutes
+      - Washer / dryer: status = current status; remaining time = timestamp; total time = minutes. Running: -unknown, -unavailable. Interrupted: Pause. Terminal: Power_Off, End, Finished (dryer adds Wrinkle_Care). Ignore (dryer): Initial.
+      - Dishwasher: status = operation state; remaining time = seconds. Running: -unknown, -unavailable. Terminal: End, Finished, Ready.
+      - 3D printer: status = print status; remaining time = end time (timestamp). Interrupted: Pause. Terminal: Finish, Failed, Idle. Ignore: Offline. Image = the printer's cover image entity. The done message can be a template, e.g. "{{ states('sensor.<printer>_task_name') }} complete!".
+      - EV charging status = charging state. Running: Charging. Interrupted: Stopped, NoPower. Terminal: Complete, Disconnected. Remaining time = time to full charge (timestamp); progress = battery level against the charge limit.
+      - Car navigation: status = destination; remaining time = time to arrival (timestamp). Running: -unknown, -unavailable. Terminal: unknown. Start Gate = shift state with d, r, n; Park States = p (5 min); Location = a Places sensor; Alert on Cycle Start on.
 
     All time values are normalized to minutes internally regardless of type.
   domain: automation
