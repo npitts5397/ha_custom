@@ -24,6 +24,7 @@ blueprint:
     equivalent guidance.
 
     Version history:
+      * 5.3.1 - Hand the primary lights back to Adaptive Lighting whenever they all turn off, however they were turned off (switch, automation, dashboard), not only on an off tap: manual control is cleared, the primary Adaptive Lighting switches are turned back on and, when a Priming Script is set, the lights are primed. Fixes rooms left un-adapted after a dim/min/max override when an automation later turned the lights off and back on. The lights-off run also refreshes Adaptive Lighting settings and sleep mode switches, so it can safely restart a mode-change run.
       * 5.3.0 - Off actions retry until every light reports off (up to `off_max_attempts`, default 10), sending turn-off only to lights still on; works for single-entity and multi-entity targets (the old check misread a single entity ID). A light still on after the last attempt is handed back to Adaptive Lighting so it keeps adapting. Secondary off actions use the same loop.
       * 5.2.2 - LedFx LED defaults: Small to Big, Purple, 25% brightness.
       * 5.2.1 - LedFx LED sync now re-applies when the LED colour or brightness changes, not only the effect.
@@ -366,7 +367,8 @@ blueprint:
           description: >-
             Optional. Script that primes lights while they are off (e.g. Z2M `execute_if_off`) with
             the current Adaptive Lighting values. Called after a `mode_helper` change, once the
-            Adaptive Lighting settings and sleep mode switches have been updated, with a `group_name`
+            Adaptive Lighting settings and sleep mode switches have been updated, and after all
+            primary lights turn off, once they are handed back to Adaptive Lighting, with a `group_name`
             field holding the friendly names of the primary, secondary, and additional sleep mode lights.
             Phase changes are not primed here (the phase-triggered primer handles those).
           default: {}
@@ -489,6 +491,8 @@ blueprint:
               step: 1
               unit_of_measurement: "%"
 mode: restart
+trigger_variables:
+  primary_lights_input: !input primary_lights
 trigger:
   - alias: action entity state change
     id: action_entity
@@ -522,6 +526,13 @@ trigger:
     to:
       - "on"
       - "off"
+  - alias: primary lights all turned off
+    id: primary_lights_off
+    trigger: template
+    value_template: >
+      {%- set ids = primary_lights_input.entity_id if (primary_lights_input is mapping and primary_lights_input.entity_id is defined) else [] %}
+      {%- set ids = [ids] if ids is string else ids %}
+      {{ ids | length > 0 and ids | map('states') | reject('eq', 'off') | list | length == 0 }}
 variables:
   action: >
     {%- set action = '' -%}
@@ -937,8 +948,8 @@ action:
                               prefer_rgb_color: "{{ enable_rgb_color }}"
                               turn_on_lights: false
         # TODO: I think mode and phase helpers could be removed. Maybe even automation reloaded? Could be a good opportunity to reset config...
-      - alias: mode_helper_updated or phase_helper updated or automations reloaded
-        conditions: "{{ trigger.id in ['mode_helper_updated', 'phase_helper_updated', 'automations_reloaded'] }}"
+      - alias: mode_helper_updated, phase_helper updated, automations reloaded or primary lights all turned off
+        conditions: "{{ trigger.id in ['mode_helper_updated', 'phase_helper_updated', 'automations_reloaded', 'primary_lights_off'] }}"
         sequence:
           - action: adaptive_lighting.change_switch_settings
             data:
@@ -968,10 +979,24 @@ action:
                 target:
                   entity_id:
                     "{{ sleep_mode_switches }}"
-          - alias: Prime off lights with the new Adaptive Lighting values after a mode change
+          - alias: Primary lights all off - hand them back to Adaptive Lighting
             if:
               - condition: template
-                value_template: "{{ trigger.id == 'mode_helper_updated' and (priming_script | length > 0) }}"
+                value_template: >
+                  {{ trigger.id == 'primary_lights_off'
+                     and primary_lights_adaptive_lighting_switches is mapping
+                     and (primary_lights_adaptive_lighting_switches.entity_id | default([]) | length > 0) }}
+            then:
+              - action: adaptive_lighting.set_manual_control
+                data:
+                  manual_control: false
+                  lights: "{{ [primary_lights.entity_id] if primary_lights.entity_id is string else (primary_lights.entity_id | list) }}"
+              - action: switch.turn_on
+                target: "{{ primary_lights_adaptive_lighting_switches }}"
+          - alias: Prime off lights with the current Adaptive Lighting values after a mode change or lights off
+            if:
+              - condition: template
+                value_template: "{{ trigger.id in ['mode_helper_updated', 'primary_lights_off'] and (priming_script | length > 0) }}"
             then:
               # give Adaptive Lighting a moment to recompute its attributes after the sleep switch change
               - delay: "00:00:01"
