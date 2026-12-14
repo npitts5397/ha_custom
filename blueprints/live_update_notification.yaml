@@ -14,6 +14,13 @@ blueprint:
     confirms the cycle really began (e.g. a car in Drive), for status sensors
     that go active speculatively.
 
+    Optional Park States on the same gate pause live updates once the gate
+    entity has sat in a park state for a set time while the cycle is still
+    active (e.g. a car parked with navigation still predicting a destination):
+    the live notification is replaced by a quiet "updates paused" notice with
+    the location and a map link, and live updates resume when the gate opens
+    again.
+
     Sensor type reference:
       LG Washer/Dryer — remaining_time: timestamp, total_time: minutes
 
@@ -209,6 +216,53 @@ blueprint:
           selector:
             text:
 
+        park_gate_states:
+          name: Park States (optional)
+          description: >
+            Comma-separated gate entity states meaning the cycle has stopped for
+            now (e.g. p for a car in Park). When the gate entity stays in one of
+            these states for the Park Timeout while the status sensor is still
+            active, the live notification is replaced by a quiet "updates
+            paused" notice and live updates stop until the gate opens again
+            (e.g. the car leaves Park). A done notification is not sent while
+            paused. Leave blank to disable. Needs a Start Gate Entity.
+          default: ""
+          selector:
+            text:
+
+        park_timeout:
+          name: Park Timeout
+          description: "How long the gate entity must stay in a Park State before live updates pause."
+          default: 5
+          selector:
+            number:
+              min: 1
+              max: 60
+              unit_of_measurement: min
+              mode: box
+              step: 1
+
+        park_message:
+          name: Park Message
+          description: >
+            Message on the paused notice. {minutes} is replaced with the Park
+            Timeout. The location is added after it when a Location Entity is set.
+          default: "Updates paused: parked for more than {minutes} minutes."
+          selector:
+            text:
+
+        location_entity:
+          name: Location Entity (optional)
+          description: >
+            Entity whose state names where the appliance is and that has
+            latitude/longitude attributes, e.g. a Places sensor
+            (sensor.ymir_s_current_place). Its state is shown on the paused
+            notice, and tapping the notice opens a map of its position.
+            Leave blank to leave the location out.
+          default: ""
+          selector:
+            entity:
+
     # ── Section: Notification Targets ─────────────────────────────────────
     notification_targets:
       name: Notification Targets
@@ -239,6 +293,32 @@ blueprint:
       name: Notification Behavior
       icon: mdi:bell-outline
       input:
+        start_alert:
+          name: Alert on Cycle Start
+          description: >
+            When enabled, the first notification of a cycle alerts with sound and
+            vibration (e.g. navigation starting). When disabled (default), the
+            live notification is posted passively on the silent "Live Updates"
+            channel. Interrupted and Done notifications always alert.
+          default: false
+          selector:
+            boolean:
+
+        update_interval:
+          name: Live Update Interval (minutes)
+          description: >
+            How often the running notification is refreshed from the time pattern
+            while active. Status changes (start, interrupt, done) are always sent
+            immediately. Higher values save push quota.
+          default: 5
+          selector:
+            number:
+              min: 1
+              max: 30
+              unit_of_measurement: min
+              mode: box
+              step: 1
+
         alert_on_state_change:
           name: Alert on Every Active State Change
           description: >
@@ -328,6 +408,14 @@ trigger:
     entity_id: !input start_gate_entity
     id: gate_changed
 
+  # Fires once the gate entity has held a state for the Park Timeout; the
+  # actions check whether that state is a Park State (gate_paused).
+  - platform: state
+    entity_id: !input start_gate_entity
+    for:
+      minutes: !input park_timeout
+    id: gate_parked
+
 variables:
   # Capture blueprint inputs for use in templates
   _remaining_sensor:    !input remaining_time_sensor
@@ -335,6 +423,15 @@ variables:
   _total_sensor:        !input total_time_sensor
   _total_type:          !input total_time_type
   _alert_on_state_change: !input alert_on_state_change
+  _start_alert:         !input start_alert
+  _update_interval:     !input update_interval
+  _live_channel:        "{{ 'Live Updates Alert' if _start_alert else 'Live Updates' }}"
+  _live_importance:     "{{ 'default' if _start_alert else 'low' }}"
+  # Time-pattern refreshes only go out every Live Update Interval minutes;
+  # every other trigger passes.
+  throttle_ok: >
+    {{ trigger.id != 'time_updated'
+       or (now().minute % ([_update_interval | int(5), 1] | max)) == 0 }}
   _done_enabled:          !input done_notification_enabled
   _status_sensor:       !input status_sensor
   _states_running:      !input states_running
@@ -353,6 +450,10 @@ variables:
   _progress_max_sensor: !input progress_max_sensor
   _gate_entity_raw:     !input start_gate_entity
   _gate_states:         !input start_gate_states
+  _park_states:         !input park_gate_states
+  _park_timeout:        !input park_timeout
+  _park_message:        !input park_message
+  _location_entity:     !input location_entity
   _image_url: >
     {% if _notification_image == '' %}
       {{ '' }}
@@ -655,12 +756,42 @@ variables:
       {% endif %}
     {% endfor %}
     {{ ns.v }}
+  # Paused: the gate is closed and has sat in a Park State for the Park
+  # Timeout (5 s slack for trigger timing). Blocks live updates and the done
+  # notification until the gate opens again.
+  park_parts: >
+    {{ (_park_states | default('')).split(',') | map('trim') | map('lower') | reject('eq','') | list }}
+  gate_paused: >
+    {% if not has_gate or park_parts | count == 0 or gate_open %}
+      {{ false }}
+    {% else %}
+      {% set ns = namespace(v=false) %}
+      {% set limit = (_park_timeout | float(5)) * 60 - 5 %}
+      {% for e in gate_entities %}
+        {% set s = states[e] %}
+        {% if s is not none
+              and s.state | lower in park_parts
+              and (as_timestamp(now()) - as_timestamp(s.last_changed)) >= limit %}
+          {% set ns.v = true %}
+        {% endif %}
+      {% endfor %}
+      {{ ns.v }}
+    {% endif %}
   gate_armed: >
-    {{ not has_gate or gate_open or gate_changed_after_start }}
+    {{ (not has_gate or gate_open or gate_changed_after_start) and not gate_paused }}
   gate_armed_prev: >
     {{ not has_gate or gate_open or gate_changed_after_prev }}
 
   # ── Notification content ───────────────────────────────────────────────
+  location_name: >
+    {% set s = states(_location_entity) if _location_entity != '' else '' %}
+    {{ s if s not in ['unknown', 'unavailable', ''] else '' }}
+  map_url: >
+    {% set lat = state_attr(_location_entity, 'latitude') if _location_entity != '' else none %}
+    {% set lon = state_attr(_location_entity, 'longitude') if _location_entity != '' else none %}
+    {% if lat is number and lon is number %}https://www.google.com/maps/search/?api=1&query={{ lat }},{{ lon }}{% endif %}
+  park_text: >
+    {{ _park_message | replace('{minutes}', _park_timeout | int(5) | string) }}{% if location_name != '' %} Location: {{ location_name }}.{% endif %}
   notify_list: >
     {% set raw = states(_notify_helper) if _notify_helper != '' else _notify_targets %}
     {{ raw.split(',') | map('trim') | reject('eq', '') | list }}
@@ -711,7 +842,8 @@ action:
                             sticky: true
                             persistent: true
                             live_update: true
-                            importance: low
+                            channel: "{{ _live_channel }}"
+                            importance: "{{ _live_importance }}"
                             alert_once: true
                             progress: "{{ progress_pct | int }}"
                             progress_max: 100
@@ -735,6 +867,35 @@ action:
                           data:
                             tag: "{{ _notification_tag }}"
 
+    # ── CASE 0b: Parked past the Park Timeout — close out the live update ──
+    # Replaces the live notification (same tag) with a quiet, dismissable
+    # notice. Live updates stay paused until the gate opens again (CASE 1).
+    - conditions:
+        - condition: template
+          value_template: >
+            {{ trigger.id == 'gate_parked'
+               and gate_paused
+               and (in_active_state or in_interrupted_state) }}
+      sequence:
+        - repeat:
+            for_each: "{{ notify_list }}"
+            sequence:
+              - action: "{{ repeat.item }}"
+                data:
+                  title: "⏸️ {{ _appliance_name }} {{ states(_status_sensor) | title }}"
+                  message: "{{ park_text }}"
+                  data:
+                    tag: "{{ _notification_tag }}"
+                    channel: Live Updates
+                    importance: low
+                    sticky: false
+                    persistent: false
+                    alert_once: true
+                    notification_icon: "{{ _notification_icon }}"
+                    clickAction: "{{ map_url if map_url != '' else _notification_url }}"
+                    actions: >
+                      {{ [{'action': 'URI', 'title': 'Open map', 'uri': map_url}] if map_url != '' else [] }}
+
     # ── CASE 1: Status changed to an active (running) state ──────────────
     # Also entered when the start gate opens while the status is already
     # active — that is the real cycle start for gated entities.
@@ -757,7 +918,8 @@ action:
                     sticky: true
                     persistent: true
                     live_update: true
-                    importance: default
+                    channel: "{{ _live_channel }}"
+                    importance: "{{ _live_importance }}"
                     alert_once: "{{ not _alert_on_state_change }}"
                     progress: "{{ progress_pct | int }}"
                     progress_max: 100
@@ -774,6 +936,7 @@ action:
             {{ not status_changed
                and in_active_state
                and gate_armed
+               and throttle_ok
                and (_remaining_sensor != '' or _progress_sensor != '') }}
       sequence:
         - repeat:
@@ -788,7 +951,8 @@ action:
                     sticky: true
                     persistent: true
                     live_update: true
-                    importance: low
+                    channel: "{{ _live_channel }}"
+                    importance: "{{ _live_importance }}"
                     alert_once: true
                     progress: "{{ progress_pct | int }}"
                     progress_max: 100
@@ -830,7 +994,8 @@ action:
           value_template: >
             {{ status_changed
                and in_terminal_state
-               and not in_ignore_state }}
+               and not in_ignore_state
+               and not gate_paused }}
       sequence:
         - choose:
             # Done notification when enabled, not arriving from an ignore
