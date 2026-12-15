@@ -235,7 +235,8 @@ blueprint:
           name: Park Message
           description: >
             Message on the paused notice. {minutes} is replaced with the Park
-            Timeout. The location is added after it when a Location Entity is set.
+            Timeout. When a Location Entity is set, the location follows on its
+            own line.
           default: "Updates paused: parked for more than {minutes} minutes."
           selector:
             text:
@@ -245,8 +246,9 @@ blueprint:
           description: >
             Entity whose state names where the appliance is and that has
             latitude/longitude attributes, e.g. a Places sensor
-            (sensor.ymir_s_current_place). Its state is shown on the paused
-            notice, and tapping the notice opens a map of its position.
+            (sensor.ymir_s_current_place). Its state is shown on its own line
+            in the paused and done notifications, which also get an Open map
+            button, and tapping either one opens a map of its position.
             Leave blank to leave the location out.
           default: ""
           selector:
@@ -618,7 +620,11 @@ variables:
 
   # ── Derive total duration from cycle start when total_time_sensor absent ──
   # status sensor's last_changed = moment the current state was entered (cycle start)
-  cycle_start_ts: "{{ as_timestamp(states[_status_sensor].last_changed) | int }}"
+  # 0 when the status sensor is missing (e.g. its integration is disabled),
+  # instead of a template error on every run.
+  cycle_start_ts: >
+    {% set s = states[_status_sensor] %}
+    {{ as_timestamp(s.last_changed) | int if s is not none else 0 }}
   total_min_effective: >
     {% if total_min > 0 %}
       {{ total_min }}
@@ -780,7 +786,13 @@ variables:
     {% set lon = state_attr(_location_entity, 'longitude') if _location_entity != '' else none %}
     {% if lat is number and lon is number %}https://www.google.com/maps/search/?api=1&query={{ lat }},{{ lon }}{% endif %}
   park_text: >
-    {{ _park_message | replace('{minutes}', _park_timeout | int(5) | string) }}{% if location_name != '' %} Location: {{ location_name }}.{% endif %}
+    {{ _park_message | replace('{minutes}', _park_timeout | int(5) | string) }}{% if location_name != '' %}{{ '\n' ~ location_name }}{% endif %}
+  # Location on its own line under the done message (Android drops blank
+  # lines, so no spacer line).
+  done_text: >
+    {{ _done_message }}{% if location_name != '' %}{{ '\n' ~ location_name }}{% endif %}
+  map_actions: >
+    {{ [{'action': 'URI', 'title': 'Open map', 'uri': map_url}] if map_url != '' else [] }}
   notify_list: >
     {% set raw = states(_notify_helper) if _notify_helper != '' else _notify_targets %}
     {{ raw.split(',') | map('trim') | reject('eq', '') | list }}
@@ -882,8 +894,7 @@ action:
                     alert_once: true
                     notification_icon: "{{ _notification_icon }}"
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
-                    actions: >
-                      {{ [{'action': 'URI', 'title': 'Open map', 'uri': map_url}] if map_url != '' else [] }}
+                    actions: "{{ map_actions }}"
 
     # ── CASE 1: Status changed to an active (running) state ──────────────
     # Also entered when the start gate opens while the status is already
@@ -984,15 +995,20 @@ action:
             {{ status_changed
                and in_terminal_state
                and not in_ignore_state
-               and not gate_paused }}
+               and not gate_paused
+               and from_status not in ['unavailable', 'unknown', ''] }}
+      # A status coming back from unavailable/unknown is an integration blip,
+      # not a cycle ending, so it is skipped entirely.
       sequence:
         - choose:
-            # Done notification when enabled, not arriving from an ignore
-            # state, and the gate actually opened during the cycle
+            # Done notification when enabled, coming from a running or
+            # interrupted state (not ignore / another terminal state), and the
+            # gate actually opened during the cycle
             - conditions:
                 - condition: template
                   value_template: >
-                    {{ _done_enabled and not from_in_ignore and gate_armed_prev }}
+                    {{ _done_enabled and not from_in_ignore and gate_armed_prev
+                       and (from_in_active or from_in_interrupted) }}
               sequence:
                 - repeat:
                     for_each: "{{ notify_list }}"
@@ -1000,22 +1016,28 @@ action:
                       - action: "{{ repeat.item }}"
                         data:
                           title: "✅ {{ _appliance_name }} Done!"
-                          message: "{{ _done_message }}"
+                          message: "{{ done_text }}"
+                          # Built as a dict so 'actions' is only sent when there
+                          # is a map (a Location Entity is set).
+                          data: >
+                            {% set d = {'tag': _notification_tag, 'sticky': false, 'importance': 'default',
+                                        'notification_icon': _notification_icon,
+                                        'clickAction': map_url if map_url != '' else _notification_url,
+                                        'image': _image_url} %}
+                            {{ dict(d, actions=map_actions) if map_actions | count > 0 else d }}
+            # Silently clear when leaving a running/interrupted/ignore state
+            # without a done notification (done disabled, arrived via ignore
+            # state, or the gate never opened). Terminal -> terminal changes
+            # (e.g. End -> Power_Off) leave the existing done notification alone.
+            - conditions:
+                - condition: template
+                  value_template: "{{ from_in_active or from_in_interrupted or from_in_ignore }}"
+              sequence:
+                - repeat:
+                    for_each: "{{ notify_list }}"
+                    sequence:
+                      - action: "{{ repeat.item }}"
+                        data:
+                          message: clear_notification
                           data:
                             tag: "{{ _notification_tag }}"
-                            sticky: false
-                            importance: default
-                            notification_icon: "{{ _notification_icon }}"
-                            clickAction: "{{ _notification_url }}"
-                            image: "{{ _image_url }}"
-          # Default: silently clear (done disabled, arrived via ignore state,
-          # or the gate never opened so nothing was ever posted)
-          default:
-            - repeat:
-                for_each: "{{ notify_list }}"
-                sequence:
-                  - action: "{{ repeat.item }}"
-                    data:
-                      message: clear_notification
-                      data:
-                        tag: "{{ _notification_tag }}"
