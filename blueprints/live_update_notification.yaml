@@ -7,11 +7,11 @@ blueprint:
 
     Example setups (state values match case-insensitively):
 
-      - Washer / dryer: status = current status; remaining time = timestamp; total time = minutes. Running: -unknown, -unavailable. Interrupted: Pause. Terminal: Power_Off, End, Finished (dryer adds Wrinkle_Care). Ignore (dryer): Initial.
-      - Dishwasher: status = operation state; remaining time = seconds. Running: -unknown, -unavailable. Terminal: End, Finished, Ready.
-      - 3D printer: status = print status; remaining time = end time (timestamp). Interrupted: Pause. Terminal: Finish, Failed, Idle. Ignore: Offline. Image = the printer's cover image entity. The done message can be a template, e.g. "{{ states('sensor.<printer>_task_name') }} complete!".
-      - EV charging status = charging state. Running: Charging. Interrupted: Stopped, NoPower. Terminal: Complete, Disconnected. Remaining time = time to full charge (timestamp); progress = battery level against the charge limit.
-      - Car navigation: status = destination; remaining time = time to arrival (timestamp). Running: -unknown, -unavailable. Terminal: unknown. Start Gate = shift state with d, r, n; Park States = p (5 min); Location = a Places sensor; Alert on Cycle Start on.
+      - Washer / dryer (LG ThinQ): status = current status; remaining time = timestamp; total time = minutes. Running: -unknown, -unavailable. Interrupted: Pause. Terminal: Power_Off, End, Finished (dryer adds Wrinkle_Care). Ignore (dryer): Initial.
+      - Dishwasher (Home Connect): status = operation state; remaining time = seconds. Running: -unknown, -unavailable. Terminal: End, Finished, Ready.
+      - 3D printer (Bambu Lab): status = print status; remaining time = end time (timestamp). Interrupted: Pause. Terminal: Finish, Failed, Idle. Ignore: Offline. Image = the printer's cover image entity. The done message can be a template, e.g. "{{ states('sensor.<printer>_task_name') }} complete!".
+      - EV charging (Tesla via Tessie / Teslemetry): status = charging state. Running: Charging. Interrupted: Stopped, NoPower. Terminal: Complete, Disconnected. Remaining time = time to full charge (timestamp); progress = battery level against the charge limit.
+      - Car navigation (Tesla): status = destination; remaining time = time to arrival (timestamp). Running: -unknown, -unavailable. Terminal: unknown. Start Gate = shift state with d, r, n; Park States = p (5 min); Location = a Places sensor; Alert on Cycle Start on.
 
     All time values are normalized to minutes internally regardless of type.
   domain: automation
@@ -247,9 +247,10 @@ blueprint:
             Entity whose state names where the appliance is and that has
             latitude/longitude attributes, e.g. a Places sensor
             (sensor.ymir_s_current_place). Its state is shown on its own line
-            in the paused and done notifications, which also get an Open map
-            button, and tapping either one opens a map of its position.
-            Leave blank to leave the location out.
+            in the paused and done notifications. Live, paused and done
+            notifications all get an Open map button, and tapping any of them
+            opens a map of its position as of the last update. Leave blank to
+            leave the location out.
           default: ""
           selector:
             entity:
@@ -291,6 +292,31 @@ blueprint:
             vibration (e.g. navigation starting). When disabled (default), the
             live notification is posted passively on the silent "Live Updates"
             channel. Interrupted and Done notifications always alert.
+          default: false
+          selector:
+            boolean:
+
+        promote_live_update:
+          name: Promote as Live Update
+          description: >
+            When enabled, the running notification asks Android to promote it to
+            a Live Update: a status bar chip and a pinned spot at the top of the
+            notification shade (e.g. navigation). When disabled (default), it is
+            posted as a regular ongoing notification in the Silent section, still
+            with the progress bar and countdown. Interrupted and Done notifications
+            still alert either way.
+          default: false
+          selector:
+            boolean:
+
+        image_when_promoted:
+          name: Keep Image When Promoted
+          description: >
+            Android currently refuses to promote notifications that carry an image
+            (big-picture layout), so by default the image is left off the running
+            notification while Promote as Live Update is on (the Done notification
+            still gets it). Enable this to test whether a newer Android version
+            promotes image notifications.
           default: false
           selector:
             boolean:
@@ -437,6 +463,8 @@ variables:
   _notification_icon:   !input notification_icon
   _notification_url:    !input notification_url
   _notification_image:  !input notification_image
+  _promote:             !input promote_live_update
+  _image_when_promoted: !input image_when_promoted
   _progress_sensor:     !input progress_sensor
   _progress_max_sensor: !input progress_max_sensor
   _gate_entity_raw:     !input start_gate_entity
@@ -457,6 +485,9 @@ variables:
     {% else %}
       {{ states(_notification_image) }}
     {% endif %}
+  # Android won't promote a notification with an image (big-picture style),
+  # so drop it from running notifications while promotion is requested.
+  _live_image_url: "{{ _image_url if (not _promote or _image_when_promoted) else '' }}"
 
   # ── State bucket lists ──────────────────────────────────────────────────
   # Entries prefixed with '-' switch a bucket to exclusion mode.
@@ -649,10 +680,35 @@ variables:
       100
     {% endif %}
 
+  # ── Remaining / total time in seconds (for the progress percentage) ────
+  remaining_s: >
+    {% if _remaining_sensor == '' %}
+      {{ -1 }}
+    {% else %}
+      {% set s = states(_remaining_sensor) %}
+      {% if s in ['unknown', 'unavailable', ''] %}
+        {{ -1 }}
+      {% elif _remaining_type == 'timestamp' %}
+        {{ [(as_timestamp(s) - as_timestamp(now())) | int, 0] | max }}
+      {% elif _remaining_type == 'seconds' %}
+        {{ [s | int(0), 0] | max }}
+      {% else %}
+        {{ [s | int(0) * 60, 0] | max }}
+      {% endif %}
+    {% endif %}
+  total_s_effective: >
+    {% if total_min > 0 %}
+      {{ total_min * 60 }}
+    {% elif has_remaining_data and chrono_when > 0 and cycle_start_ts > 0 %}
+      {{ [chrono_when - cycle_start_ts, 0] | max }}
+    {% else %}
+      0
+    {% endif %}
+
   # ── Progress percentage ────────────────────────────────────────────────
   progress_pct: >
-    {% if has_time_data %}
-      {{ [[(((total_min_effective - remaining_min) / total_min_effective) * 100) | int, 0] | max, 100] | min }}
+    {% if has_time_data and total_s_effective > 0 and remaining_s >= 0 %}
+      {{ [[(((total_s_effective - remaining_s) / total_s_effective) * 100) | int, 0] | max, 100] | min }}
     {% elif has_ext_progress and ext_progress_max > 0 %}
       {{ [(ext_progress_val / ext_progress_max * 100) | int, 100] | min }}
     {% else %}
@@ -778,10 +834,10 @@ variables:
     {{ not has_gate or gate_open or gate_changed_after_prev }}
 
   # ── Notification content ───────────────────────────────────────────────
-  location_name: >
+  location_name: |
     {% set s = states(_location_entity) if _location_entity != '' else '' %}
     {{ s if s not in ['unknown', 'unavailable', ''] else '' }}
-  map_url: >
+  map_url: |
     {% set lat = state_attr(_location_entity, 'latitude') if _location_entity != '' else none %}
     {% set lon = state_attr(_location_entity, 'longitude') if _location_entity != '' else none %}
     {% if lat is number and lon is number %}https://www.google.com/maps/search/?api=1&query={{ lat }},{{ lon }}{% endif %}
@@ -815,11 +871,11 @@ action:
           value_template: "{{ trigger.id == 'ha_restarted' }}"
       sequence:
         - choose:
-            # Active or interrupted: silently re-post the live notification
+            # Active: silently re-post the live notification
             - conditions:
                 - condition: template
                   value_template: >
-                    {{ (in_active_state or in_interrupted_state) and gate_armed }}
+                    {{ in_active_state and gate_armed }}
               sequence:
                 - repeat:
                     for_each: "{{ notify_list }}"
@@ -842,7 +898,7 @@ action:
                             tag: "{{ _notification_tag }}"
                             sticky: true
                             persistent: true
-                            live_update: true
+                            live_update: "{{ _promote }}"
                             channel: "{{ _live_channel }}"
                             importance: "{{ _live_importance }}"
                             alert_once: true
@@ -851,8 +907,9 @@ action:
                             chronometer: "{{ has_remaining_data }}"
                             when: "{{ chrono_when }}"
                             notification_icon: "{{ _notification_icon }}"
-                            clickAction: "{{ _notification_url }}"
-                            image: "{{ _image_url }}"
+                            clickAction: "{{ map_url if map_url != '' else _notification_url }}"
+                            actions: "{{ map_actions }}"
+                            image: "{{ _live_image_url }}"
             # Terminal: clear any stale notification left from before restart
             - conditions:
                 - condition: template
@@ -917,7 +974,7 @@ action:
                     tag: "{{ _notification_tag }}"
                     sticky: true
                     persistent: true
-                    live_update: true
+                    live_update: "{{ _promote }}"
                     channel: "{{ _live_channel }}"
                     importance: "{{ _live_importance }}"
                     alert_once: "{{ not _alert_on_state_change }}"
@@ -926,14 +983,15 @@ action:
                     chronometer: "{{ has_remaining_data }}"
                     when: "{{ chrono_when }}"
                     notification_icon: "{{ _notification_icon }}"
-                    clickAction: "{{ _notification_url }}"
-                    image: "{{ _image_url }}"
+                    clickAction: "{{ map_url if map_url != '' else _notification_url }}"
+                    actions: "{{ map_actions }}"
+                    image: "{{ _live_image_url }}"
 
     # ── CASE 2: Time sensor updated while active (keep body current) ──────
     - conditions:
         - condition: template
           value_template: >
-            {{ not status_changed
+            {{ trigger.id == 'time_updated'
                and in_active_state
                and gate_armed
                and throttle_ok
@@ -950,7 +1008,7 @@ action:
                     tag: "{{ _notification_tag }}"
                     sticky: true
                     persistent: true
-                    live_update: true
+                    live_update: "{{ _promote }}"
                     channel: "{{ _live_channel }}"
                     importance: "{{ _live_importance }}"
                     alert_once: true
@@ -959,8 +1017,9 @@ action:
                     chronometer: "{{ has_remaining_data }}"
                     when: "{{ chrono_when }}"
                     notification_icon: "{{ _notification_icon }}"
-                    clickAction: "{{ _notification_url }}"
-                    image: "{{ _image_url }}"
+                    clickAction: "{{ map_url if map_url != '' else _notification_url }}"
+                    actions: "{{ map_actions }}"
+                    image: "{{ _live_image_url }}"
 
     # ── CASE 3: Cycle interrupted / paused ────────────────────────────────
     - conditions:
@@ -982,11 +1041,12 @@ action:
                     tag: "{{ _notification_tag }}"
                     sticky: true
                     persistent: true
-                    live_update: true
+                    live_update: "{{ _promote }}"
                     importance: default
                     notification_icon: "{{ _notification_icon }}"
-                    clickAction: "{{ _notification_url }}"
-                    image: "{{ _image_url }}"
+                    clickAction: "{{ map_url if map_url != '' else _notification_url }}"
+                    actions: "{{ map_actions }}"
+                    image: "{{ _live_image_url }}"
 
     # ── CASE 4: Terminal state (done / off / idle) ────────────────────────
     - conditions:
@@ -1010,6 +1070,8 @@ action:
                     {{ _done_enabled and not from_in_ignore and gate_armed_prev
                        and (from_in_active or from_in_interrupted) }}
               sequence:
+                - delay:
+                    seconds: 3
                 - repeat:
                     for_each: "{{ notify_list }}"
                     sequence:
