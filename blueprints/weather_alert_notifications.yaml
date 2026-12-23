@@ -1,0 +1,243 @@
+blueprint:
+  name: Weather Alert Notifications (NWS)
+  description: |
+    Sends National Weather Service alerts to Android phones, with urgency matched to the alert.
+
+    Warnings are high importance (red), watches normal (amber), everything else quiet (blue). Tornado Warnings use the alarm_stream channel (sounds on silent) and send the text first so nothing delays delivery, then add the radar image silently 5 seconds later.
+
+    New alerts sound once. NWS updates replace the notification silently unless the start or end time changed (then it sounds again and says what changed), and it clears when the alert is cancelled or ends. Run the automation manually to re-send every active alert.
+
+    Quiet while asleep (optional): while the Sleep Entity is in a sleep state, updates to an alert that was already sent arrive silently, even when the start or end time changed. New alerts still sound, including a watch upgraded to a warning, and Tornado Warnings ignore this setting.
+
+    Requires an NWS Alerts sensor with an "Alerts" list attribute, and tier icons named <Icon Prefix>warning.png, watch.png and advisory.png.
+
+    Version history:
+      * 1.1.0 - Add optional quiet while asleep (Sleep Entity, Sleep States).
+      * 1.0.0 - Initial version, converted from the Weather Alert Notifications automation.
+  domain: automation
+  author: npitts5397
+  source_url: https://github.com/npitts5397/ha_custom/blob/main/blueprints/weather_alert_notifications.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    alerts:
+      name: Alerts
+      icon: mdi:weather-lightning-rainy
+      input:
+        alert_sensor:
+          name: NWS Alerts Sensor
+          description: Sensor whose "Alerts" attribute lists the active alerts.
+          selector:
+            entity:
+              domain: sensor
+        home_area:
+          name: Home Area
+          description: Your county or zone exactly as NWS names it. Shown first when an alert covers several areas. Leave blank to show the first area listed.
+          default: ""
+          selector:
+            text:
+    notification_targets:
+      name: Notification Targets
+      icon: mdi:cellphone-message
+      input:
+        notify_helper:
+          name: Notify Targets Helper (optional)
+          description: input_text holding a comma-separated list of notify services. When set, it is used instead of Notify Targets.
+          default: ""
+          selector:
+            entity:
+              domain: input_text
+        notify_targets:
+          name: Notify Targets
+          description: Comma-separated notify services, e.g. notify.mobile_app_my_phone. Used when no helper is set.
+          default: ""
+          selector:
+            text:
+    quiet_while_asleep:
+      name: Quiet While Asleep
+      icon: mdi:sleep
+      collapsed: true
+      input:
+        sleep_entity:
+          name: Sleep Entity (optional)
+          description: Entity that shows when you are asleep, e.g. a room mode input_select. Leave blank to turn this feature off.
+          default: ""
+          selector:
+            entity:
+        sleep_states:
+          name: Sleep States
+          description: Comma-separated states of the Sleep Entity that mean asleep (not case-sensitive).
+          default: Sleep
+          selector:
+            text:
+    appearance:
+      name: Appearance
+      icon: mdi:palette
+      collapsed: true
+      input:
+        radar_image:
+          name: Radar Image URL
+          description: Image shown in the notification. Pick your station's loop at radar.weather.gov (e.g. .../ridge/standard/KXXX_loop.gif).
+          default: https://radar.weather.gov/ridge/standard/CONUS_loop.gif
+          selector:
+            text:
+        tap_path:
+          name: Tap Path
+          description: Dashboard path or URL opened when the notification is tapped.
+          default: /lovelace
+          selector:
+            text:
+        icon_prefix:
+          name: Icon Prefix
+          description: Path prefix of the tier icons; "warning.png", "watch.png" or "advisory.png" is added to it.
+          default: /local/weather/weather_alert_
+          selector:
+            text:
+        max_description:
+          name: Maximum Description Length
+          default: 240
+          selector:
+            number:
+              min: 60
+              max: 1000
+              step: 10
+              mode: box
+              unit_of_measurement: characters
+
+# Variable prefixes (cfg, step1-3) keep alphabetical order equal to dependency order.
+mode: queued
+max: 10
+
+variables:
+  cfg_alert_sensor: !input alert_sensor
+  cfg_home_area: !input home_area
+  cfg_icon_prefix: !input icon_prefix
+  cfg_max_description: !input max_description
+  cfg_notify_helper: !input notify_helper
+  cfg_notify_targets: !input notify_targets
+  cfg_radar_image: !input radar_image
+  cfg_sleep_entity: !input sleep_entity
+  cfg_sleep_states: !input sleep_states
+  cfg_tap_path: !input tap_path
+  step1_asleep: "{{ cfg_sleep_entity | length > 0 and states(cfg_sleep_entity) | lower in (cfg_sleep_states | lower).split(',') | map('trim') | reject('eq', '') | list }}"
+  step1_has_previous: "{{ trigger is defined and trigger.platform == 'state' and trigger.from_state is not none and trigger.from_state.state not in ['unavailable', 'unknown'] }}"
+  step1_is_manual: "{{ trigger is not defined or trigger.platform != 'state' }}"
+  step1_last_run: "{{ as_timestamp(this.attributes.last_triggered, 0) if this is defined and this.attributes.last_triggered else 0 }}"
+  step1_notify_list: "{% set raw = states(cfg_notify_helper) if cfg_notify_helper else cfg_notify_targets %}{{ raw.split(',') | map('trim') | reject('eq', '') | list }}"
+  step2_tracked: |-
+    {% set ns = namespace(now=[], prev=[]) %}
+    {% set old = (trigger.from_state.attributes.get('Alerts') or []) if step1_has_previous else [] %}
+    {% for side, alerts in [('now', state_attr(cfg_alert_sensor, 'Alerts') or []), ('prev', old)] %}
+    {% for a in alerts if (a.Status or 'Actual') == 'Actual' %}
+    {% set v = namespace(p=none) %}
+    {% for c in a.VTEC or [] %}{% set p = c.split('.') %}{% if v.p is none and p | count > 5 and p[1] not in ['CAN', 'EXP', 'UPG'] %}{% set v.p = p %}{% endif %}{% endfor %}
+    {% if not a.VTEC or v.p is not none %}
+    {% set entry = {'id': a.ID, 'key': (v.p[2:6] | join('_')) if v.p else a.ID, 'phase': v.p[1] if v.p else 'NEW', 'hazard': v.p[3] if v.p else '', 'level': v.p[4] if v.p else '', 'start': as_timestamp(a.Onset, 0), 'end': as_timestamp(a.Ends, 0)} %}
+    {% if side == 'now' %}{% set ns.now = ns.now + [entry] %}{% else %}{% set ns.prev = ns.prev + [entry] %}{% endif %}
+    {% endif %}
+    {% endfor %}
+    {% endfor %}
+    {{ {'now': ns.now, 'prev': ns.prev} }}
+  step3_cleared: "{% set current = step2_tracked.now | map(attribute='key') | list %}{{ step2_tracked.prev | map(attribute='key') | reject('in', current) | unique | list }}"
+  step3_outgoing: |-
+    {% macro when(ts) %}{{ (ts | timestamp_custom('%a %-I:%M %p')) | replace(':00 ', ' ') }}{% endmacro %}
+    {% macro span(d) %}{% set h = d | abs / 3600 %}{{ (h | round(1) | string | replace('.0', '') ~ 'h') if h >= 1 else ((d | abs / 60) | round | int ~ 'm') }}{% endmacro %}
+    {% set icons = [['tornado','mdi:weather-tornado','🌪️'],['hurricane|tropical|typhoon','mdi:cloud-alert','🌀'],['thunderstorm','mdi:weather-lightning-rainy','⛈️'],['ice storm|freezing rain|sleet','mdi:cloud-alert','🧊'],['blizzard|winter storm|snow squall|lake effect','mdi:snowflake-alert','❄️'],['winter weather|snow','mdi:snowflake-alert','🌨️'],['storm surge|coastal|surf|rip current','mdi:cloud-alert','🌊'],['flood|hydrologic','mdi:home-flood','🌊'],['cold|wind chill|freeze|frost','mdi:snowflake-thermometer','🥶'],['heat','mdi:thermometer-alert','🥵'],['fire|red flag','mdi:fire-alert','🔥'],['fog','mdi:cloud-alert','🌫️'],['smoke|dust|ash|air quality|air stagnation','mdi:cloud-alert','😷'],['wind|gale','mdi:cloud-alert','💨']] %}
+    {% set phases = {'NEW':'New','CON':'Continued','EXT':'Extended','EXA':'Expanded','EXB':'Extended and expanded','COR':'Corrected'} %}
+    {% set now_ts = as_timestamp(now()) %}
+    {% set ns = namespace(out=[], late=[]) %}
+    {% for t in step2_tracked.now %}
+    {% set a = (state_attr(cfg_alert_sensor, 'Alerts') or []) | selectattr('ID', 'eq', t.id) | first %}
+    {% set known = step2_tracked.prev | selectattr('key', 'eq', t.key) | list %}
+    {% set sent = as_timestamp(a.Sent, now_ts) %}
+    {% set changed = known | count > 0 and t.id not in (known | map(attribute='id') | list) %}
+    {% set was = known | first if changed else none %}
+    {% set end_diff = t.end - was.end if was and t.end and was.end else 0 %}
+    {% set start_diff = t.start - was.start if was and t.start and was.start > now_ts else 0 %}
+    {% set retimed = end_diff | abs > 60 or start_diff | abs > 60 %}
+    {% set tornado = 'Tornado Warning' in a.Event %}
+    {% set hushed = changed and step1_asleep and not tornado %}
+    {% set quiet = changed and (hushed or not retimed) %}
+    {% set callout = [('extended ' ~ span(end_diff)) if end_diff > 60 else ('ends ' ~ span(end_diff) ~ ' earlier') if end_diff < -60 else '', ('starts ' ~ span(start_diff) ~ (' later' if start_diff > 0 else ' earlier')) if start_diff | abs > 60 else ''] | reject('eq', '') | join(', ') %}
+    {% set already_sent = not step1_is_manual and known | count == 0 and sent < step1_last_run and now_ts - sent > 1800 %}
+    {% if step1_is_manual or changed or (known | count == 0 and (step1_has_previous or sent >= step1_last_run)) %}
+    {% set v = namespace(icon='mdi:cloud-alert', emoji='') %}
+    {% for text in [a.Event, a.Headline or ''] %}{% for i in icons if v.emoji == '' and text | lower | regex_search(i[0]) %}{% if v.emoji == '' %}{% set v.icon = i[1] %}{% set v.emoji = i[2] %}{% endif %}{% endfor %}{% endfor %}
+    {% set tier = 'warning' if 'Warning' in a.Event else 'watch' if 'Watch' in a.Event else 'advisory' %}
+    {% set desc = a.Description or '' %}
+    {% set what = desc | regex_findall('(?s)(?:WHAT|HAZARD)\.\.\.(.*?)(?=\n\s*\n|\n\* |$)') %}
+    {% set brief = (what[0] if what else ((a.Headline or desc) | capitalize)) | regex_replace('\s+', ' ') | regex_replace('could gust as high as ', 'gusting to ') | regex_replace('(?i)total snow accumulations?', 'Snow') | regex_replace('between (\S+) and (\S+) (inches|mph)', '\\1–\\2 \\3') | regex_replace('(\d) to (\d)', '\\1–\\2') | regex_replace('of (\d+) inches or (?:greater|more)', '\\1+ inches') | regex_replace(', with locally higher amounts(?: possible)?', ', locally higher') | regex_replace(' inches', ' in') | regex_replace('[Ww]inds gusting ', 'Gusts ') | trim | truncate(cfg_max_description, false, '…') | replace('&', '&amp;') | replace('<', '&lt;') %}
+    {% set start = as_timestamp(a.Onset or a.Sent, now_ts) %}
+    {% set end = as_timestamp(a.Ends or a.Expires, now_ts + 21600) %}
+    {% set active = start <= now_ts %}
+    {% set timing = 'until ' ~ when(end) if active else when(start) ~ ' → ' ~ when(end) %}
+    {% set areas = (a.AreasAffected or '').split(';') | map('trim') | reject('eq', '') | list %}
+    {% set lead = cfg_home_area if cfg_home_area in areas else (areas | first | default('')) %}
+    {% set area = lead ~ (' + ' ~ (areas | count - 1) ~ ' more' if areas | count > 1 else '') %}
+    {% set from_watch = t.level == 'W' and step2_tracked.prev | selectattr('hazard', 'eq', t.hazard) | selectattr('level', 'eq', 'A') | list | count > 0 %}
+    {% set phase = 'Upgraded from watch' if from_watch and not known else ('Was ' ~ when(was.start) ~ ' → ' ~ when(was.end)) if retimed and was.end else phases.get(t.phase, 'Updated') %}
+    {% set chips = [a.Severity, a.Certainty, phase] | reject('in', [none, '', 'Unknown']) | join(' · ') %}
+    {% set channel_tier = 'advisory' if already_sent or hushed else tier %}
+    {% set data = {'tag': 'nws_' ~ t.key, 'notification_icon': v.icon, 'color': {'warning':'#C62828','watch':'#F59E0B','advisory':'#5B8DB8'}[tier], 'channel': {'warning':'Weather Warnings','watch':'Weather Watches','advisory':'Weather Advisories'}[channel_tier], 'importance': {'warning':'high','watch':'default','advisory':'low'}[channel_tier], 'clickAction': cfg_tap_path, 'icon_url': cfg_icon_prefix ~ tier ~ '.png', 'image': cfg_radar_image, 'alert_once': quiet, 'timeout': [(end - now_ts) | int, 60] | max} %}
+    {% if tier == 'warning' %}{% set data = dict(data, ttl=0, priority='high', sticky='true', car_ui=true, visibility='public') %}{% endif %}
+    {% if tornado %}{% set data = dict(data, image=cfg_radar_image if quiet or already_sent else '', channel=data.channel if already_sent else 'alarm_stream') %}{% endif %}
+    {% if active %}{% set data = dict(data, chronometer=true, when=end | int) %}{% endif %}
+    {% set title = '🚨🌪️ TORNADO WARNING · TAKE SHELTER NOW' if tornado else {'warning':'🚨','watch':'⚠️','advisory':'ℹ️'}[tier] ~ v.emoji ~ ' ' ~ a.Event ~ ' · ' ~ timing %}
+    {% set shelter = 'Basement or interior room, away from windows. In effect ' ~ timing ~ '.<br>' if tornado else '' %}
+    {% set ns.out = ns.out + [{'title': title, 'message': shelter ~ (('⏱️ ' ~ callout[0] | upper ~ callout[1:] ~ '. ') if callout else '') ~ brief ~ '<br>' ~ chips ~ '<br>📍 ' ~ area, 'delay': 0, 'data': data}] %}
+    {% if tornado and not quiet and not already_sent %}{% set ns.late = ns.late + [dict(ns.out | last, delay=5, data=dict(data, image=cfg_radar_image, alert_once=true))] %}{% endif %}
+    {% endif %}
+    {% endfor %}
+    {{ ns.out + ns.late }}
+
+triggers:
+  - trigger: state
+    attribute: Alerts
+    entity_id: !input alert_sensor
+    # Watches the alert list, not the count: a watch upgraded to a warning leaves the count unchanged.
+
+conditions:
+  - condition: not
+    conditions:
+      - condition: state
+        entity_id: !input alert_sensor
+        state:
+          - unavailable
+          - unknown
+  - condition: template
+    value_template: "{{ step3_outgoing | count > 0 or step3_cleared | count > 0 }}"
+
+actions:
+  - alias: Clear alerts that ended or were replaced
+    repeat:
+      for_each: "{{ step3_cleared }}"
+      sequence:
+        - variables:
+            cleared_tag: nws_{{ repeat.item }}
+        - repeat:
+            for_each: "{{ step1_notify_list }}"
+            sequence:
+              - action: "{{ repeat.item }}"
+                data:
+                  data:
+                    tag: "{{ cleared_tag }}"
+                  message: clear_notification
+                continue_on_error: true
+  - alias: Send new and updated alerts
+    repeat:
+      for_each: "{{ step3_outgoing }}"
+      sequence:
+        - variables:
+            alert: "{{ repeat.item }}"
+        - delay:
+            seconds: "{{ alert.delay }}"
+          # Only the tornado radar follow-up waits: the alarm and full text go first, then the same notification is silently updated with radar.
+        - repeat:
+            for_each: "{{ step1_notify_list }}"
+            sequence:
+              - action: "{{ repeat.item }}"
+                data:
+                  data: "{{ alert.data }}"
+                  message: "{{ alert.message }}"
+                  title: "{{ alert.title }}"
+                continue_on_error: true
