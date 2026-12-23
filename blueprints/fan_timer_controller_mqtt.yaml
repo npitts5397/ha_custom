@@ -1,9 +1,13 @@
 blueprint:
-  name: Fan Timer Controller (MQTT)
+  name: Fan Timer Controller (MQTT) [DEPRECATED]
   domain: automation
   author: Nathaniel Pitts
   source_url: https://github.com/npitts5397/ha_custom/blob/main/blueprints/fan_timer_controller_mqtt.yaml
   description: | 
+    **DEPRECATED:** no longer maintained. Use Fan Auto-Off Countdown instead:
+    https://github.com/npitts5397/ha_custom/blob/main/blueprints/fan_auto_off_countdown.yaml
+    Note that the taps are reversed there: the countdown starts whenever the fan turns on, and `up_double` skips it.
+
     Sets a timer for a fan. Intended for use with Invelli VZM35-SN switches.
 
     Supported switch events:
@@ -19,6 +23,7 @@ blueprint:
       #1.0.0 - HA-110 - Initial version.
       #1.0.1 - HA-110 - Turn on fan when `up_double` if not already on.
       #1.0.2 - HA-110 - Block circular triggering.
+      #1.0.3 - Deprecated in favor of Fan Auto-Off Countdown. No functional changes.
 
     Known issues:
       * N/A
