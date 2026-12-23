@@ -1,15 +1,7 @@
 fan_led_countdown:
   alias: Fan LED countdown
-  description: 'Drains an Inovelli Blue switch''s 7-LED bar from top to bottom over the time left on a fan''s auto-off. action: show (needs total and remaining seconds) draws the whole bar; each LED gets its own timed effect, rounded up so it never goes dark early and still expires on its own if Home Assistant is down. action: step (also needs timer and finishes) waits for each LED due to drain within the next 60 s and turns it off exactly on time, unless that countdown was cancelled or restarted meanwhile. action: clear returns the bar to normal with one led_effect command. Called by the ''Fan auto-off countdown'' automation.'
-  icon: mdi:led-strip-variant
-  mode: parallel
-  max: 20
+  description: "Drains an Inovelli Blue switch's 7-LED bar from top to bottom over the time left on a fan's auto-off, and flashes the lit LEDs near the end (slow_blink from 2:00 left, fast_blink from 1:00 left). action: show (needs total and remaining seconds) draws the whole bar, already flashing if under 2 min; each LED gets its own timed effect, rounded up so it never goes dark early and still expires on its own if Home Assistant is down. action: step (also needs timer and finishes) waits for each LED due to drain within the next 60 s and turns it off exactly on time. action: blink (also needs timer, finishes, wait and effect) waits until a flash threshold and switches the still-lit LEDs to that effect. step and blink stop if the countdown was cancelled or restarted meanwhile. action: clear returns the bar to normal: a per-LED individual_led_effect clear_effect for LEDs 1-7 (the bar-wide led_effect clear does not cancel individual effects), then the bar-wide clear. Called by the 'Fan auto-off countdown' automation."
   fields:
-    led_device:
-      name: Switch (Zigbee2MQTT friendly name)
-      required: true
-      selector:
-        text: {}
     action:
       default: show
       name: Action
@@ -17,105 +9,204 @@ fan_led_countdown:
       selector:
         select:
           options:
-          - show
-          - step
-          - clear
-    total:
-      name: Total seconds
+            - show
+            - step
+            - blink
+            - clear
+    color:
+      default: 255
+      name: LED colour (0-255 hue, 255 = white)
       selector:
         number:
+          max: 255
           min: 0
-          max: 32767
-          mode: box
+    finishes:
+      name: Timer finishes_at when step was scheduled (step only)
+      selector:
+        text: {}
+    led_device:
+      name: Switch (Zigbee2MQTT friendly name)
+      required: true
+      selector:
+        text: {}
+    level:
+      default: 50
+      name: LED brightness (the automation passes the switch's LedIntensityWhenOn)
+      selector:
+        number:
+          max: 100
+          min: 1
     remaining:
       name: Remaining seconds
       selector:
         number:
-          min: 0
           max: 32767
+          min: 0
           mode: box
     timer:
       name: Countdown timer (step only)
       selector:
         entity:
           domain: timer
-    finishes:
-      name: Timer finishes_at when step was scheduled (step only)
+    total:
+      name: Total seconds
       selector:
-        text: {}
-    color:
-      default: 255
-      name: LED colour (0-255 hue, 255 = white)
+        number:
+          max: 32767
+          min: 0
+          mode: box
+    wait:
+      name: Seconds until the flash threshold (blink only)
       selector:
         number:
           min: 0
-          max: 255
-    level:
-      default: 50
-      name: LED brightness (the automation passes the switch's LedIntensityWhenOn)
+          max: 60
+          step: 0.1
+          mode: box
+    effect:
+      name: "Effect at the threshold (blink only): slow_blink, fast_blink, or clear (used 1 s before the fan turns off, since the switch takes about a second to change effect)"
       selector:
-        number:
-          min: 1
-          max: 100
+        select:
+          options:
+            - slow_blink
+            - fast_blink
+            - clear
+  icon: mdi:led-strip-variant
+  max: 20
+  mode: parallel
   sequence:
-  - if:
-    - condition: template
-      value_template: '{{ (led_device | default('''') | string | trim) in ['''', ''none''] }}'
-    then:
-    - stop: No LED switch assigned to this fan
-  - variables:
-      col: '{{ color | default(255) | int(255) }}'
-      lvl: '{{ [level | default(50) | int(50), 1] | max }}'
-      rem: '{{ remaining | default(0) | float(0) }}'
-      tot: '{{ total | default(0) | float(0) }}'
-      topic: zigbee2mqtt/{{ led_device }}/set
-      t0: '{{ now().timestamp() }}'
-  - if:
-    - condition: template
-      value_template: '{{ action == ''clear'' or tot <= 0 or rem <= 0 }}'
-    then:
-    - action: mqtt.publish
-      data:
-        topic: '{{ topic }}'
-        payload: '{{ {''led_effect'': {''effect'': ''clear_effect'', ''color'': col, ''level'': lvl, ''duration'': 255}} | to_json }}'
-    - stop: Cleared
-  - repeat:
-      for_each:
-      - 7
-      - 6
-      - 5
-      - 4
-      - 3
-      - 2
-      - 1
-      sequence:
-      - variables:
-          left: '{{ rem - tot * (repeat.item - 1) / 7 }}'
-      - variables:
-          flip: '{{ action == ''step'' and repeat.item > 1 and 0 < left <= 60 }}'
-          secs: '{{ (rem - left) if action == ''step'' else (left if left > 0 else rem) }}'
-      - variables:
-          dur: '{% set s = secs | float(0) %}{% if s <= 60 %}{{ [1, s | round(0, ''ceil'') | int] | max }}{% elif s <= 3600 %}{{ 60 + (s / 60) | round(0, ''ceil'') | int }}{% else %}{{ [120 + (s / 3600) | round(0, ''ceil'') | int, 254] | min }}{% endif %}'
-      - if:
+    - if:
         - condition: template
-          value_template: '{{ action == ''show'' }}'
-        then:
+          value_template: "{{ (led_device | default('') | string | trim) in ['', 'none'] }}"
+      then:
+        - stop: No LED switch assigned to this fan
+    - variables:
+        col: "{{ color | default(255) | int(255) }}"
+        lvl: "{{ [level | default(50) | int(50), 1] | max }}"
+        rem: "{{ remaining | default(0) | float(0) }}"
+        t0: "{{ now().timestamp() }}"
+        topic: zigbee2mqtt/{{ led_device }}/set
+        tot: "{{ total | default(0) | float(0) }}"
+    - if:
+        - condition: template
+          value_template: "{{ action == 'clear' or tot <= 0 or rem <= 0 }}"
+      then:
+        - alias: Clear each LED individual effect
+          repeat:
+            for_each:
+              - 1
+              - 2
+              - 3
+              - 4
+              - 5
+              - 6
+              - 7
+            sequence:
+              - action: mqtt.publish
+                data:
+                  topic: "{{ topic }}"
+                  payload: "{{ {'individual_led_effect': {'led': repeat.item | string, 'effect': 'clear_effect', 'color': col, 'level': lvl, 'duration': 255}} | to_json }}"
         - action: mqtt.publish
           data:
-            topic: '{{ topic }}'
-            payload: '{{ {''individual_led_effect'': {''led'': repeat.item | string, ''effect'': (''solid'' if left > 0 else ''off''), ''color'': col, ''level'': lvl, ''duration'': dur | int}} | to_json }}'
-      - if:
+            payload: "{{ {'led_effect': {'effect': 'clear_effect', 'color': col, 'level': lvl, 'duration': 255}} | to_json }}"
+            topic: "{{ topic }}"
+        - stop: Cleared
+    - alias: "blink: wait for the threshold, then flash the LEDs still lit"
+      if:
         - condition: template
-          value_template: '{{ flip }}'
-        then:
+          value_template: "{{ action == 'blink' }}"
+      then:
         - delay:
-            seconds: '{{ [0, left - (now().timestamp() - t0)] | max | round(1) }}'
+            seconds: "{{ [0, (wait | default(0) | float(0)) - (now().timestamp() - t0)] | max | round(1) }}"
         - if:
-          - condition: template
-            value_template: '{{ not is_state(timer, ''active'') or (state_attr(timer, ''finishes_at'') | string) != (finishes | string) }}'
+            - condition: template
+              value_template: "{{ not is_state(timer, 'active') or (state_attr(timer, 'finishes_at') | string) != (finishes | string) }}"
           then:
-          - stop: Countdown cancelled or restarted while waiting
-        - action: mqtt.publish
-          data:
-            topic: '{{ topic }}'
-            payload: '{{ {''individual_led_effect'': {''led'': repeat.item | string, ''effect'': ''off'', ''color'': col, ''level'': lvl, ''duration'': dur | int}} | to_json }}'
+            - stop: Countdown cancelled or restarted while waiting
+        - alias: "Pre-off clear: return the bar to normal just ahead of the turn-off"
+          if:
+            - condition: template
+              value_template: "{{ effect == 'clear' }}"
+          then:
+            - repeat:
+                for_each:
+                  - 1
+                  - 2
+                  - 3
+                  - 4
+                  - 5
+                  - 6
+                  - 7
+                sequence:
+                  - action: mqtt.publish
+                    data:
+                      topic: "{{ topic }}"
+                      payload: "{{ {'individual_led_effect': {'led': repeat.item | string, 'effect': 'clear_effect', 'color': col, 'level': lvl, 'duration': 255}} | to_json }}"
+            - action: mqtt.publish
+              data:
+                topic: "{{ topic }}"
+                payload: "{{ {'led_effect': {'effect': 'clear_effect', 'color': col, 'level': lvl, 'duration': 255}} | to_json }}"
+            - stop: Cleared ahead of turn-off
+        - variables:
+            r2: "{{ ((as_datetime(finishes) - now()).total_seconds()) | round(1) }}"
+        - repeat:
+            for_each:
+              - 7
+              - 6
+              - 5
+              - 4
+              - 3
+              - 2
+              - 1
+            sequence:
+              - variables:
+                  bl: "{{ r2 - tot * (repeat.item - 1) / 7 }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ bl > 0 }}"
+                then:
+                  - action: mqtt.publish
+                    data:
+                      topic: "{{ topic }}"
+                      payload: "{% set s = bl | float(0) %}{% set d = [1, s | round(0, 'ceil') | int] | max if s <= 60 else 60 + (s / 60) | round(0, 'ceil') | int %}{{ {'individual_led_effect': {'led': repeat.item | string, 'effect': effect, 'color': col, 'level': lvl, 'duration': d}} | to_json }}"
+        - stop: Flashing
+    - repeat:
+        for_each:
+          - 7
+          - 6
+          - 5
+          - 4
+          - 3
+          - 2
+          - 1
+        sequence:
+          - variables:
+              left: "{{ rem - tot * (repeat.item - 1) / 7 }}"
+          - variables:
+              flip: "{{ action == 'step' and repeat.item > 1 and 0 < left <= 60 }}"
+              secs: "{{ (rem - left) if action == 'step' else (left if left > 0 else rem) }}"
+          - variables:
+              dur: "{% set s = secs | float(0) %}{% if s <= 60 %}{{ [1, s | round(0, 'ceil') | int] | max }}{% elif s <= 3600 %}{{ 60 + (s / 60) | round(0, 'ceil') | int }}{% else %}{{ [120 + (s / 3600) | round(0, 'ceil') | int, 254] | min }}{% endif %}"
+          - if:
+              - condition: template
+                value_template: "{{ action == 'show' }}"
+            then:
+              - action: mqtt.publish
+                data:
+                  payload: "{{ {'individual_led_effect': {'led': repeat.item | string, 'effect': ('off' if left <= 0 else ('fast_blink' if rem <= 60 else ('slow_blink' if rem <= 120 else 'solid'))), 'color': col, 'level': lvl, 'duration': dur | int}} | to_json }}"
+                  topic: "{{ topic }}"
+          - if:
+              - condition: template
+                value_template: "{{ flip }}"
+            then:
+              - delay:
+                  seconds: "{{ [0, left - (now().timestamp() - t0)] | max | round(1) }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ not is_state(timer, 'active') or (state_attr(timer, 'finishes_at') | string) != (finishes | string) }}"
+                then:
+                  - stop: Countdown cancelled or restarted while waiting
+              - action: mqtt.publish
+                data:
+                  payload: "{{ {'individual_led_effect': {'led': repeat.item | string, 'effect': 'off', 'color': col, 'level': lvl, 'duration': dur | int}} | to_json }}"
+                  topic: "{{ topic }}"
