@@ -1,7 +1,7 @@
 blueprint:
   name: "Live Update Notification"
   description: |
-    Sends a persistent Android Live Update notification while a status-based entity is active (appliances, EV charging, navigation, etc.). Uses a chronometer (local phone countdown) for the live time display. Running States is a catch-all residual — any state not in Interrupted, Terminal, or Ignore is treated as active. Supports inclusion, exclusion (-prefix), and match-all (blank) modes for Running States. Fires a dismissable done notification on completion (or silently clears if the done notification is disabled).
+    Sends a persistent Android Live Update notification while a status-based entity is active (appliances, EV charging, navigation, etc.). Uses a chronometer (local phone countdown) for the live time display. Running States is a catch-all residual — any state not in Interrupted, Terminal, or Ignore is treated as active. Supports inclusion, exclusion (-prefix), and match-all (blank) modes for Running States. Fires a dismissable done notification on completion (or silently clears if the done notification is disabled). If that final message is missed, a live notification that gets regular updates removes itself after three missed updates.
 
     An optional Start Gate holds the notification back until a second entity confirms the cycle really began (e.g. a car in Drive), for status sensors that go active speculatively. Optional Park States on the same gate pause live updates once the gate entity has sat in a park state for a set time while the cycle is still active (e.g. a car parked with navigation still predicting a destination): the live notification is replaced by a quiet "updates paused" notice with the location and a map link, and live updates resume when the gate opens again.
 
@@ -327,6 +327,9 @@ blueprint:
             How often the running notification is refreshed from the time pattern
             while active. Status changes (start, interrupt, done) are always sent
             immediately. Higher values save push quota.
+            With a remaining time or progress sensor set, a live notification
+            that stops being updated removes itself after three times this
+            interval, so a missed done message can't leave it stuck.
           default: 5
           selector:
             number:
@@ -467,6 +470,16 @@ variables:
   _image_when_promoted: !input image_when_promoted
   _progress_sensor:     !input progress_sensor
   _progress_max_sensor: !input progress_max_sensor
+  # Seconds before Android removes each notification by itself. Live ones last
+  # three update intervals and every refresh restarts the clock, so a missed
+  # done message can't leave one stuck. Without a time or progress sensor there
+  # are no refreshes, so those get the long value (7 days). The other
+  # notifications send the long value too, because older Android versions may
+  # otherwise keep the short one from the live notification they replace.
+  _long_timeout: 604800
+  _live_timeout: >
+    {{ ([_update_interval | int(5), 1] | max) * 180
+       if _remaining_sensor != '' or _progress_sensor != '' else _long_timeout }}
   _gate_entity_raw:     !input start_gate_entity
   _gate_states:         !input start_gate_states
   _park_states:         !input park_gate_states
@@ -905,6 +918,7 @@ action:
                             progress: "{{ progress_pct | int }}"
                             progress_max: 100
                             chronometer: "{{ has_remaining_data }}"
+                            timeout: "{{ _live_timeout }}"
                             when: "{{ chrono_when }}"
                             notification_icon: "{{ _notification_icon }}"
                             clickAction: "{{ map_url if map_url != '' else _notification_url }}"
@@ -949,6 +963,7 @@ action:
                     sticky: false
                     persistent: false
                     alert_once: true
+                    timeout: "{{ _long_timeout }}"
                     notification_icon: "{{ _notification_icon }}"
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
                     actions: "{{ map_actions }}"
@@ -981,6 +996,7 @@ action:
                     progress: "{{ progress_pct | int }}"
                     progress_max: 100
                     chronometer: "{{ has_remaining_data }}"
+                    timeout: "{{ _live_timeout }}"
                     when: "{{ chrono_when }}"
                     notification_icon: "{{ _notification_icon }}"
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
@@ -1015,6 +1031,7 @@ action:
                     progress: "{{ progress_pct | int }}"
                     progress_max: 100
                     chronometer: "{{ has_remaining_data }}"
+                    timeout: "{{ _live_timeout }}"
                     when: "{{ chrono_when }}"
                     notification_icon: "{{ _notification_icon }}"
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
@@ -1043,6 +1060,7 @@ action:
                     persistent: true
                     live_update: "{{ _promote }}"
                     importance: default
+                    timeout: "{{ _long_timeout }}"
                     notification_icon: "{{ _notification_icon }}"
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
                     actions: "{{ map_actions }}"
@@ -1079,10 +1097,12 @@ action:
                         data:
                           title: "✅ {{ _appliance_name }} Done!"
                           message: "{{ done_text }}"
+                          # High priority so Android doesn't hold it back on an idle phone.
                           # Built as a dict so 'actions' is only sent when there
                           # is a map (a Location Entity is set).
                           data: >
                             {% set d = {'tag': _notification_tag, 'sticky': false, 'importance': 'default',
+                                        'priority': 'high', 'timeout': _long_timeout,
                                         'notification_icon': _notification_icon,
                                         'clickAction': map_url if map_url != '' else _notification_url,
                                         'image': _image_url} %}
