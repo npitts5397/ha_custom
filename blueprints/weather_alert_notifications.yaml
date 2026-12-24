@@ -9,9 +9,12 @@ blueprint:
 
     Quiet while asleep (optional): while the Sleep Entity is in a sleep state, updates to an alert that was already sent arrive silently, even when the start or end time changed. New alerts still sound, including a watch upgraded to a warning, and Tornado Warnings ignore this setting.
 
+    Radar refresh (optional): silently re-sends the alerts still showing on each phone, so the radar image stays current. Dismiss an alert and it stays gone on that phone until NWS updates it.
+
     Requires an NWS Alerts sensor with an "Alerts" list attribute, and tier icons named <Icon Prefix>warning.png, watch.png and advisory.png.
 
     Version history:
+      * 1.2.0 - Add optional radar refresh (Refresh Radar, Refresh Interval, Refresh Helper).
       * 1.1.0 - Add optional quiet while asleep (Sleep Entity, Sleep States).
       * 1.0.0 - Initial version, converted from the Weather Alert Notifications automation.
   domain: automation
@@ -70,6 +73,52 @@ blueprint:
           default: Sleep
           selector:
             text:
+    radar_refresh:
+      name: Radar Refresh
+      icon: mdi:radar
+      collapsed: true
+      input:
+        refresh_radar:
+          name: Refresh Radar
+          description: |
+            Silently updates the radar image on alerts you haven't dismissed. Needs the Refresh Helper below.
+
+            - Swiping an alert away stops its refreshes on that phone only. The next NWS update shows it again as usual, and refreshes resume.
+            - Tapping an alert does not dismiss it. Alerts stay in place when tapped while this is on.
+            - Refreshes pause while you are asleep (see Quiet While Asleep) and stop when the alert ends.
+            - Change notes such as "Extended 6h" are only shown until the next refresh.
+            - If the phone can't reach Home Assistant when you dismiss an alert, it can reappear at the next refresh, possibly with sound.
+            - Android only: other phones don't report dismissals.
+          default: false
+          selector:
+            boolean:
+        refresh_interval:
+          name: Refresh Interval
+          description: How often to refresh. Each refresh downloads the image again for every alert on every phone. A radar loop is roughly 600 KB, so one alert showing all day uses about 55 MB per phone at 15 minutes, 85 MB at 10 and 170 MB at 5.
+          default: /15
+          selector:
+            select:
+              mode: dropdown
+              options:
+                - label: 5 minutes
+                  value: /5
+                - label: 10 minutes
+                  value: /10
+                - label: 15 minutes
+                  value: /15
+                - label: 20 minutes
+                  value: /20
+                - label: 30 minutes
+                  value: /30
+                - label: 1 hour
+                  value: "0"
+        refresh_helper:
+          name: Refresh Helper
+          description: input_text where the automation records which alerts are showing on which phone. Set its maximum length to 255, leave it empty, don't edit it, and don't share it with another automation.
+          default: ""
+          selector:
+            entity:
+              domain: input_text
     appearance:
       name: Appearance
       icon: mdi:palette
@@ -104,9 +153,11 @@ blueprint:
               mode: box
               unit_of_measurement: characters
 
-# Variable prefixes (cfg, step1-3) keep alphabetical order equal to dependency order.
+# Variable prefixes (cfg, step0-3) keep alphabetical order equal to dependency order.
 mode: queued
-max: 10
+max: 30
+trace:
+  stored_traces: 20
 
 variables:
   cfg_alert_sensor: !input alert_sensor
@@ -116,14 +167,23 @@ variables:
   cfg_notify_helper: !input notify_helper
   cfg_notify_targets: !input notify_targets
   cfg_radar_image: !input radar_image
+  cfg_refresh_helper: !input refresh_helper
+  cfg_refresh_radar: !input refresh_radar
   cfg_sleep_entity: !input sleep_entity
   cfg_sleep_states: !input sleep_states
   cfg_tap_path: !input tap_path
+  # Refresh Helper contents: time of the last non-refresh run, then one <alert key>@<phone> per notification still showing.
+  step0_memory: "{{ states(cfg_refresh_helper).split(';') if cfg_refresh_helper else [] }}"
+  step0_refresh_on: "{{ cfg_refresh_radar and cfg_refresh_helper | length > 0 }}"
   step1_asleep: "{{ cfg_sleep_entity | length > 0 and states(cfg_sleep_entity) | lower in (cfg_sleep_states | lower).split(',') | map('trim') | reject('eq', '') | list }}"
   step1_has_previous: "{{ trigger is defined and trigger.platform == 'state' and trigger.from_state is not none and trigger.from_state.state not in ['unavailable', 'unknown'] }}"
-  step1_is_manual: "{{ trigger is not defined or trigger.platform != 'state' }}"
-  step1_last_run: "{{ as_timestamp(this.attributes.last_triggered, 0) if this is defined and this.attributes.last_triggered else 0 }}"
+  step1_is_manual: "{{ trigger is not defined or trigger.platform not in ['state', 'time_pattern', 'event'] }}"
+  step1_is_refresh: "{{ trigger is defined and trigger.platform == 'time_pattern' }}"
+  # Refreshes and dismissals also change last_triggered, so the time in the Refresh Helper is preferred.
+  step1_last_run: "{% set saved = step0_memory | first | default(0) | float(0) %}{{ saved if saved > 0 else as_timestamp(this.attributes.last_triggered, 0) if this is defined and this.attributes.last_triggered else 0 }}"
   step1_notify_list: "{% set raw = states(cfg_notify_helper) if cfg_notify_helper else cfg_notify_targets %}{{ raw.split(',') | map('trim') | reject('eq', '') | list }}"
+  step1_now: "{{ as_timestamp(now()) | int }}"
+  step1_showing: "{{ step0_memory | select('search', '@') | list }}"
   step2_tracked: |-
     {% set ns = namespace(now=[], prev=[]) %}
     {% set old = (trigger.from_state.attributes.get('Alerts') or []) if step1_has_previous else [] %}
@@ -157,10 +217,10 @@ variables:
     {% set retimed = end_diff | abs > 60 or start_diff | abs > 60 %}
     {% set tornado = 'Tornado Warning' in a.Event %}
     {% set hushed = changed and step1_asleep and not tornado %}
-    {% set quiet = changed and (hushed or not retimed) %}
+    {% set quiet = step1_is_refresh or (changed and (hushed or not retimed)) %}
     {% set callout = [('extended ' ~ span(end_diff)) if end_diff > 60 else ('ends ' ~ span(end_diff) ~ ' earlier') if end_diff < -60 else '', ('starts ' ~ span(start_diff) ~ (' later' if start_diff > 0 else ' earlier')) if start_diff | abs > 60 else ''] | reject('eq', '') | join(', ') %}
-    {% set already_sent = not step1_is_manual and known | count == 0 and sent < step1_last_run and now_ts - sent > 1800 %}
-    {% if step1_is_manual or changed or (known | count == 0 and (step1_has_previous or sent >= step1_last_run)) %}
+    {% set already_sent = not step1_is_manual and not step1_is_refresh and known | count == 0 and sent < step1_last_run and now_ts - sent > 1800 %}
+    {% if step1_is_manual or changed or (step1_is_refresh and as_timestamp(a.Ends or a.Expires, now_ts + 1) > now_ts) or (not step1_is_refresh and known | count == 0 and (step1_has_previous or sent >= step1_last_run)) %}
     {% set v = namespace(icon='mdi:cloud-alert', emoji='') %}
     {% for text in [a.Event, a.Headline or ''] %}{% for i in icons if v.emoji == '' and text | lower | regex_search(i[0]) %}{% if v.emoji == '' %}{% set v.icon = i[1] %}{% set v.emoji = i[2] %}{% endif %}{% endfor %}{% endfor %}
     {% set tier = 'warning' if 'Warning' in a.Event else 'watch' if 'Watch' in a.Event else 'advisory' %}
@@ -180,11 +240,12 @@ variables:
     {% set channel_tier = 'advisory' if already_sent or hushed else tier %}
     {% set data = {'tag': 'nws_' ~ t.key, 'notification_icon': v.icon, 'color': {'warning':'#C62828','watch':'#F59E0B','advisory':'#5B8DB8'}[tier], 'channel': {'warning':'Weather Warnings','watch':'Weather Watches','advisory':'Weather Advisories'}[channel_tier], 'importance': {'warning':'high','watch':'default','advisory':'low'}[channel_tier], 'clickAction': cfg_tap_path, 'icon_url': cfg_icon_prefix ~ tier ~ '.png', 'image': cfg_radar_image, 'alert_once': quiet, 'timeout': [(end - now_ts) | int, 60] | max} %}
     {% if tier == 'warning' %}{% set data = dict(data, ttl=0, priority='high', sticky='true', car_ui=true, visibility='public') %}{% endif %}
-    {% if tornado %}{% set data = dict(data, image=cfg_radar_image if quiet or already_sent else '', channel=data.channel if already_sent else 'alarm_stream') %}{% endif %}
+    {% if step0_refresh_on %}{% set data = dict(data, sticky='true') %}{% endif %}
+    {% if tornado %}{% set data = dict(data, image=cfg_radar_image if quiet or already_sent else '', channel=data.channel if already_sent or step1_is_refresh else 'alarm_stream') %}{% endif %}
     {% if active %}{% set data = dict(data, chronometer=true, when=end | int) %}{% endif %}
     {% set title = '🚨🌪️ TORNADO WARNING · TAKE SHELTER NOW' if tornado else {'warning':'🚨','watch':'⚠️','advisory':'ℹ️'}[tier] ~ v.emoji ~ ' ' ~ a.Event ~ ' · ' ~ timing %}
     {% set shelter = 'Basement or interior room, away from windows. In effect ' ~ timing ~ '.<br>' if tornado else '' %}
-    {% set ns.out = ns.out + [{'title': title, 'message': shelter ~ (('⏱️ ' ~ callout[0] | upper ~ callout[1:] ~ '. ') if callout else '') ~ brief ~ '<br>' ~ chips ~ '<br>📍 ' ~ area, 'delay': 0, 'data': data}] %}
+    {% set ns.out = ns.out + [{'key': t.key, 'title': title, 'message': shelter ~ (('⏱️ ' ~ callout[0] | upper ~ callout[1:] ~ '. ') if callout else '') ~ brief ~ '<br>' ~ chips ~ '<br>📍 ' ~ area, 'delay': 0, 'data': data}] %}
     {% if tornado and not quiet and not already_sent %}{% set ns.late = ns.late + [dict(ns.out | last, delay=5, data=dict(data, image=cfg_radar_image, alert_once=true))] %}{% endif %}
     {% endif %}
     {% endfor %}
@@ -195,35 +256,58 @@ triggers:
     attribute: Alerts
     entity_id: !input alert_sensor
     # Watches the alert list, not the count: a watch upgraded to a warning leaves the count unchanged.
+  - trigger: time_pattern
+    enabled: !input refresh_radar
+    minutes: !input refresh_interval
+  - trigger: event
+    enabled: !input refresh_radar
+    event_type: mobile_app_notification_cleared
 
 conditions:
-  - condition: not
-    conditions:
-      - condition: state
-        entity_id: !input alert_sensor
-        state:
-          - unavailable
-          - unknown
-  - condition: template
-    value_template: "{{ step3_outgoing | count > 0 or step3_cleared | count > 0 }}"
+  - alias: A tracked alert was dismissed, a refresh is due for an alert still showing, or there is something to send or clear
+    condition: template
+    value_template: |-
+      {% set kind = trigger.platform if trigger is defined else none %}
+      {% if kind == 'event' %}{{ step0_refresh_on and (trigger.event.data.tag | default('', true) | string)[4:] in step1_showing }}
+      {% elif states(cfg_alert_sensor) in ['unavailable', 'unknown'] %}{{ false }}
+      {% elif kind == 'time_pattern' %}{{ step0_refresh_on and not step1_asleep and step1_showing | map('regex_replace', '@.*$', '') | select('in', step3_outgoing | map(attribute='key') | list) | list | count > 0 }}
+      {% else %}{{ step3_outgoing | count > 0 or step3_cleared | count > 0 }}{% endif %}
 
 actions:
+  - alias: "Dismissed on a phone: stop refreshing that alert there"
+    if:
+      - condition: template
+        value_template: "{{ trigger is defined and trigger.platform == 'event' }}"
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ cfg_refresh_helper }}"
+        data:
+          value: "{{ states(cfg_refresh_helper).split(';') | reject('eq', trigger.event.data.tag[4:]) | join(';') }}"
+      - stop: Dismissal recorded
   - alias: Clear alerts that ended or were replaced
     repeat:
       for_each: "{{ step3_cleared }}"
       sequence:
         - variables:
-            cleared_tag: nws_{{ repeat.item }}
+            cleared_key: "{{ repeat.item }}"
         - repeat:
             for_each: "{{ step1_notify_list }}"
             sequence:
-              - action: "{{ repeat.item }}"
-                data:
-                  data:
-                    tag: "{{ cleared_tag }}"
-                  message: clear_notification
-                continue_on_error: true
-  - alias: Send new and updated alerts
+              - variables:
+                  phone: "{{ repeat.item | replace('notify.', '') | replace('mobile_app_', '') }}"
+                  service: "{{ repeat.item }}"
+              - repeat:
+                  # The plain tag is used while radar refresh is off, or was before it was turned on.
+                  for_each: "{{ ['nws_' ~ cleared_key] + (['nws_' ~ cleared_key ~ '@' ~ phone] if cfg_refresh_helper else []) }}"
+                  sequence:
+                    - action: "{{ service }}"
+                      data:
+                        data:
+                          tag: "{{ repeat.item }}"
+                        message: clear_notification
+                      continue_on_error: true
+  - alias: Send new and updated alerts, or refresh the ones still showing
     repeat:
       for_each: "{{ step3_outgoing }}"
       sequence:
@@ -235,9 +319,43 @@ actions:
         - repeat:
             for_each: "{{ step1_notify_list }}"
             sequence:
-              - action: "{{ repeat.item }}"
-                data:
-                  data: "{{ alert.data }}"
-                  message: "{{ alert.message }}"
-                  title: "{{ alert.title }}"
-                continue_on_error: true
+              - variables:
+                  slot: "{{ alert.key }}@{{ repeat.item | replace('notify.', '') | replace('mobile_app_', '') }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ not step1_is_refresh or slot in states(cfg_refresh_helper).split(';') }}"
+                then:
+                  - action: "{{ repeat.item }}"
+                    data:
+                      data: "{{ dict(alert.data, tag='nws_' ~ slot) if step0_refresh_on else alert.data }}"
+                      message: "{{ alert.message }}"
+                      title: "{{ alert.title }}"
+                    continue_on_error: true
+                  - alias: Remove a copy sent before radar refresh was turned on
+                    if:
+                      - condition: template
+                        value_template: "{{ step0_refresh_on and not step1_is_refresh and slot not in step1_showing and alert.delay == 0 }}"
+                    then:
+                      - action: "{{ repeat.item }}"
+                        data:
+                          data:
+                            tag: nws_{{ alert.key }}
+                          message: clear_notification
+                        continue_on_error: true
+  - alias: Record the run time and which alerts are now showing on which phone
+    if:
+      - condition: template
+        value_template: "{{ cfg_refresh_helper | length > 0 and not step1_is_refresh }}"
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ cfg_refresh_helper }}"
+        data:
+          value: |-
+            {% set active = step2_tracked.now | map(attribute='key') | list %}
+            {% set ns = namespace(slots=[], text='') %}
+            {% if step0_refresh_on %}{% for k in step3_outgoing | map(attribute='key') | unique %}{% for n in step1_notify_list %}{% set ns.slots = ns.slots + [k ~ '@' ~ (n | replace('notify.', '') | replace('mobile_app_', ''))] %}{% endfor %}{% endfor %}{% endif %}
+            {% for slot in states(cfg_refresh_helper).split(';') if '@' in slot and slot.split('@')[0] in active and slot not in ns.slots %}{% set ns.slots = ns.slots + [slot] %}{% endfor %}
+            {% for slot in ns.slots if (step1_now ~ ns.text ~ ';' ~ slot) | length <= state_attr(cfg_refresh_helper, 'max') | int(100) %}{% set ns.text = ns.text ~ ';' ~ slot %}{% endfor %}
+            {{ step1_now ~ ns.text }}
+        continue_on_error: true
