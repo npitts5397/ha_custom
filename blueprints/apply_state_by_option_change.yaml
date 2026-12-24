@@ -2,7 +2,7 @@ blueprint:
   name: Apply State by Option Change
   domain: automation
   author: Nathaniel Pitts
-  source_url: https://github.com/npitts5397/home-assistant-config/blob/main/blueprints/automation/npitts5397/apply_state_by_option_change.yaml
+  source_url: https://github.com/npitts5397/ha_custom/blob/main/blueprints/apply_state_by_option_change.yaml
   homeassistant:
     min_version: 2024.8.0
   description: |
