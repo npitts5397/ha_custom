@@ -1,9 +1,9 @@
 blueprint:
   name: Weather Alert Notifications (NWS)
   description: |
-    Sends National Weather Service alerts to Android phones, with urgency matched to the alert.
+    Sends National Weather Service alerts to Android phones and iPhones, with urgency matched to the alert. List both kinds together; each phone is detected automatically.
 
-    Warnings are high importance (red), watches normal (amber), everything else quiet (blue). Tornado Warnings use the alarm_stream channel (sounds on silent) and send the text first so nothing delays delivery, then add the radar image silently 5 seconds later.
+    On Android, warnings are high importance (red), watches normal (amber), everything else quiet (blue). Tornado Warnings use the alarm_stream channel (sounds on silent) and send the text first so nothing delays delivery, then add the radar image silently 5 seconds later.
 
     New alerts sound once. NWS updates replace the notification silently unless the start or end time changed (then it sounds again and says what changed), and it clears when the alert is cancelled or ends. Run the automation manually to re-send every active alert.
 
@@ -11,9 +11,21 @@ blueprint:
 
     Radar refresh (optional): silently re-sends the alerts still showing on each phone, so the radar image stays current. Dismiss an alert and it stays gone on that phone until NWS updates it.
 
+    iPhone support is UNTESTED: it was written from the Home Assistant companion app documentation, without an iPhone to try it on. Feedback is welcome, good or bad: https://github.com/npitts5397/ha_custom/issues
+
+    What differs on iPhone:
+      * Tornado Warnings are critical alerts (sound even when muted or in a Focus), other warnings are time-sensitive (get through a Focus), watches are normal, and everything else is delivered quietly.
+      * Allow Critical Alerts and Time Sensitive Notifications for the Home Assistant app in the iPhone's notification settings.
+      * Tornado Warnings are sent once. The radar image loads when the notification is opened, so it can't delay the alert.
+      * iOS can't replace a critical alert, so updates to a Tornado Warning can appear as separate notifications.
+      * No radar refresh, countdown, automatic timeout, colors or tier icons. iOS may not clear an ended alert if the app hasn't been used recently.
+
+    Phones are detected by manufacturer, by matching the notify service name to the companion app device. Anything that can't be identified, such as a notify group or a renamed phone, gets the Android and iPhone settings together and no radar refresh.
+
     Requires an NWS Alerts sensor with an "Alerts" list attribute, and tier icons named <Icon Prefix>warning.png, watch.png and advisory.png.
 
     Version history:
+      * 1.3.0 - Add iPhone support (untested) with automatic phone detection. Radar refresh now skips iPhones and phones that can't be identified.
       * 1.2.0 - Add optional radar refresh (Refresh Radar, Refresh Interval, Refresh Helper).
       * 1.1.0 - Add optional quiet while asleep (Sleep Entity, Sleep States).
       * 1.0.0 - Initial version, converted from the Weather Alert Notifications automation.
@@ -52,7 +64,7 @@ blueprint:
               domain: input_text
         notify_targets:
           name: Notify Targets
-          description: Comma-separated notify services, e.g. notify.mobile_app_my_phone. Used when no helper is set.
+          description: Comma-separated notify services, e.g. notify.mobile_app_my_phone. Android phones and iPhones can be mixed. Used when no helper is set.
           default: ""
           selector:
             text:
@@ -88,7 +100,7 @@ blueprint:
             - Refreshes pause while you are asleep (see Quiet While Asleep) and stop when the alert ends.
             - Change notes such as "Extended 6h" are only shown until the next refresh.
             - If the phone can't reach Home Assistant when you dismiss an alert, it can reappear at the next refresh, possibly with sound.
-            - Android only: other phones don't report dismissals.
+            - Android only. iPhones don't report dismissals, so they are skipped, as are notify groups and phones that can't be identified.
           default: false
           selector:
             boolean:
@@ -184,6 +196,20 @@ variables:
   step1_notify_list: "{% set raw = states(cfg_notify_helper) if cfg_notify_helper else cfg_notify_targets %}{{ raw.split(',') | map('trim') | reject('eq', '') | list }}"
   step1_now: "{{ as_timestamp(now()) | int }}"
   step1_showing: "{{ step0_memory | select('search', '@') | list }}"
+  # Notify service -> android, apple or unknown. The device name is checked too, for versions without notify entities.
+  step2_platforms: |-
+    {% set ns = namespace(out={}) %}
+    {% for service in step1_notify_list %}
+    {% set v = namespace(ids=[], maker='') %}
+    {% if service.startswith('notify.mobile_app_') %}
+    {% set slug = service | replace('notify.mobile_app_', '') %}
+    {% set v.ids = [device_id('notify.' ~ slug)] %}
+    {% for d in integration_entities('mobile_app') | map('device_id') | unique if d and device_attr(d, 'name') | string | slugify == slug %}{% set v.ids = v.ids + [d] %}{% endfor %}
+    {% for d in v.ids if d and not v.maker %}{% set v.maker = device_attr(d, 'manufacturer') or '' %}{% endfor %}
+    {% endif %}
+    {% set ns.out = dict(ns.out, **{service: 'unknown' if not v.maker else 'apple' if v.maker | lower == 'apple' else 'android'}) %}
+    {% endfor %}
+    {{ ns.out }}
   step2_tracked: |-
     {% set ns = namespace(now=[], prev=[]) %}
     {% set old = (trigger.from_state.attributes.get('Alerts') or []) if step1_has_previous else [] %}
@@ -243,10 +269,14 @@ variables:
     {% if step0_refresh_on %}{% set data = dict(data, sticky='true') %}{% endif %}
     {% if tornado %}{% set data = dict(data, image=cfg_radar_image if quiet or already_sent else '', channel=data.channel if already_sent or step1_is_refresh else 'alarm_stream') %}{% endif %}
     {% if active %}{% set data = dict(data, chronometer=true, when=end | int) %}{% endif %}
+    {% set hush_push = {'interruption-level': 'passive', 'sound': 'none'} %}
+    {% set push = hush_push if quiet or channel_tier == 'advisory' else {'interruption-level': 'critical', 'sound': {'name': 'default', 'critical': 1, 'volume': 1.0}} if tornado else {'interruption-level': 'time-sensitive' if channel_tier == 'warning' else 'active', 'sound': 'default'} %}
+    {% set apple = {'url': cfg_tap_path, 'push': push} %}
+    {% set apple = dict(apple, attachment={'url': cfg_radar_image, 'lazy': true}) if tornado else dict(apple, image=cfg_radar_image) %}
     {% set title = '🚨🌪️ TORNADO WARNING · TAKE SHELTER NOW' if tornado else {'warning':'🚨','watch':'⚠️','advisory':'ℹ️'}[tier] ~ v.emoji ~ ' ' ~ a.Event ~ ' · ' ~ timing %}
     {% set shelter = 'Basement or interior room, away from windows. In effect ' ~ timing ~ '.<br>' if tornado else '' %}
-    {% set ns.out = ns.out + [{'key': t.key, 'title': title, 'message': shelter ~ (('⏱️ ' ~ callout[0] | upper ~ callout[1:] ~ '. ') if callout else '') ~ brief ~ '<br>' ~ chips ~ '<br>📍 ' ~ area, 'delay': 0, 'data': data}] %}
-    {% if tornado and not quiet and not already_sent %}{% set ns.late = ns.late + [dict(ns.out | last, delay=5, data=dict(data, image=cfg_radar_image, alert_once=true))] %}{% endif %}
+    {% set ns.out = ns.out + [{'key': t.key, 'title': title, 'message': shelter ~ (('⏱️ ' ~ callout[0] | upper ~ callout[1:] ~ '. ') if callout else '') ~ brief ~ '<br>' ~ chips ~ '<br>📍 ' ~ area, 'delay': 0, 'data': data, 'apple': apple}] %}
+    {% if tornado and not quiet and not already_sent %}{% set ns.late = ns.late + [dict(ns.out | last, delay=5, data=dict(data, image=cfg_radar_image, alert_once=true), apple=dict(apple, push=hush_push))] %}{% endif %}
     {% endif %}
     {% endfor %}
     {{ ns.out + ns.late }}
@@ -320,21 +350,29 @@ actions:
             for_each: "{{ step1_notify_list }}"
             sequence:
               - variables:
+                  os: "{{ step2_platforms.get(repeat.item, 'unknown') }}"
+                  per_phone: "{{ step0_refresh_on and os == 'android' }}"
                   slot: "{{ alert.key }}@{{ repeat.item | replace('notify.', '') | replace('mobile_app_', '') }}"
+                  tag: "nws_{{ slot if per_phone else alert.key }}"
               - if:
+                  # iPhones skip the tornado radar follow-up: iOS would show it as a second notification.
                   - condition: template
-                    value_template: "{{ not step1_is_refresh or slot in states(cfg_refresh_helper).split(';') }}"
+                    value_template: "{{ (per_phone and slot in states(cfg_refresh_helper).split(';')) if step1_is_refresh else not (os == 'apple' and alert.delay > 0) }}"
                 then:
                   - action: "{{ repeat.item }}"
                     data:
-                      data: "{{ dict(alert.data, tag='nws_' ~ slot) if step0_refresh_on else alert.data }}"
-                      message: "{{ alert.message }}"
+                      data: |-
+                        {% if os == 'apple' %}{{ dict(alert.apple, tag=tag) }}
+                        {% elif os == 'android' %}{{ dict(alert.data, tag=tag) }}
+                        {% else %}{{ dict(dict(alert.data, tag=tag, url=alert.apple.url, push=alert.apple.push).items() | rejectattr(1, 'eq', '')) }}{% endif %}
+                      message: |-
+                        {% if os == 'apple' %}{{ alert.message | replace('<br>', '\n') | replace('&lt;', '<') | replace('&amp;', '&') }}{% else %}{{ alert.message }}{% endif %}
                       title: "{{ alert.title }}"
                     continue_on_error: true
                   - alias: Remove a copy sent before radar refresh was turned on
                     if:
                       - condition: template
-                        value_template: "{{ step0_refresh_on and not step1_is_refresh and slot not in step1_showing and alert.delay == 0 }}"
+                        value_template: "{{ per_phone and not step1_is_refresh and slot not in step1_showing and alert.delay == 0 }}"
                     then:
                       - action: "{{ repeat.item }}"
                         data:
@@ -354,7 +392,7 @@ actions:
           value: |-
             {% set active = step2_tracked.now | map(attribute='key') | list %}
             {% set ns = namespace(slots=[], text='') %}
-            {% if step0_refresh_on %}{% for k in step3_outgoing | map(attribute='key') | unique %}{% for n in step1_notify_list %}{% set ns.slots = ns.slots + [k ~ '@' ~ (n | replace('notify.', '') | replace('mobile_app_', ''))] %}{% endfor %}{% endfor %}{% endif %}
+            {% if step0_refresh_on %}{% for k in step3_outgoing | map(attribute='key') | unique %}{% for n in step1_notify_list if step2_platforms.get(n) == 'android' %}{% set ns.slots = ns.slots + [k ~ '@' ~ (n | replace('notify.', '') | replace('mobile_app_', ''))] %}{% endfor %}{% endfor %}{% endif %}
             {% for slot in states(cfg_refresh_helper).split(';') if '@' in slot and slot.split('@')[0] in active and slot not in ns.slots %}{% set ns.slots = ns.slots + [slot] %}{% endfor %}
             {% for slot in ns.slots if (step1_now ~ ns.text ~ ';' ~ slot) | length <= state_attr(cfg_refresh_helper, 'max') | int(100) %}{% set ns.text = ns.text ~ ';' ~ slot %}{% endfor %}
             {{ step1_now ~ ns.text }}
