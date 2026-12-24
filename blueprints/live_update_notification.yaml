@@ -14,6 +14,18 @@ blueprint:
       - Car navigation (Tesla): status = destination; remaining time = time to arrival (timestamp). Running: -unknown, -unavailable. Terminal: unknown. Start Gate = shift state with d, r, n; Park States = p (5 min); Location = a Places sensor; Alert on Cycle Start on.
 
     All time values are normalized to minutes internally regardless of type.
+
+    iPhone support is UNTESTED: it was written from the Home Assistant companion app documentation, without an iPhone to try it on. Feedback is welcome, good or bad: https://github.com/npitts5397/ha_custom/issues
+
+    iPhones are detected automatically, so list them together with Android phones. What differs on iPhone:
+
+      - With Promote as Live Update on, iPhones show a Live Activity (Lock Screen and Dynamic Island). This needs iOS 17.2 and Home Assistant 2026.7 or later, with Live Activities allowed for the Home Assistant app in iOS Settings. It is a beta feature of the app.
+      - With it off, iPhones get a regular quiet notification that is updated in place, without a progress bar or countdown. If dismissed, it returns at the next update.
+      - A Live Activity always alerts when it starts, and iOS ends it after 8 hours at most. iOS also limits how often one can be started; past that limit, new ones fail silently.
+      - Interrupted, paused and done notices end the Live Activity and arrive as separate notifications.
+      - A Live Activity does not remove itself when updates stop. If its final message is missed, it can stay for up to 8 hours.
+
+    Phones are detected by manufacturer, by matching the notify service name to the companion app device. Anything that can't be identified, such as a notify group or a renamed phone, is treated as Android.
   domain: automation
   input:
 
@@ -265,6 +277,7 @@ blueprint:
           description: >
             Comma-separated notify service names.
             E.g. notify.mobile_app_pixel_fold, notify.mobile_app_pixel_8
+            Android phones and iPhones can be mixed.
           default: ""
           selector:
             text:
@@ -304,7 +317,8 @@ blueprint:
             notification shade (e.g. navigation). When disabled (default), it is
             posted as a regular ongoing notification in the Silent section, still
             with the progress bar and countdown. Interrupted and Done notifications
-            still alert either way.
+            still alert either way. On iPhones this chooses between a Live Activity
+            and a regular quiet notification (untested, see the description).
           default: false
           selector:
             boolean:
@@ -329,7 +343,7 @@ blueprint:
             immediately. Higher values save push quota.
             With a remaining time or progress sensor set, a live notification
             that stops being updated removes itself after three times this
-            interval, so a missed done message can't leave it stuck.
+            interval, so a missed done message can't leave it stuck (Android only).
           default: 5
           selector:
             number:
@@ -875,6 +889,68 @@ variables:
       {{ _done_message.split()[0] }} in progress…
     {% endif %}
 
+  # ── iPhone support (untested) ──────────────────────────────────────────
+  # Targets whose companion app device is made by Apple. The device name is
+  # checked when there is no matching notify entity. Everything else is
+  # treated as Android.
+  apple_targets: >
+    {% set ns = namespace(r=[]) %}
+    {% for service in notify_list if service.startswith('notify.mobile_app_') %}
+      {% set slug = service | replace('notify.mobile_app_', '') %}
+      {% set dev = device_id('notify.' ~ slug) %}
+      {% set v = namespace(maker=(device_attr(dev, 'manufacturer') or '') if dev else '') %}
+      {% if not v.maker %}
+        {% for d in integration_entities('mobile_app') | map('device_id') | unique
+              if d and not v.maker and device_attr(d, 'name') | string | slugify == slug %}
+          {% set v.maker = device_attr(d, 'manufacturer') or '' %}
+        {% endfor %}
+      {% endif %}
+      {% if v.maker | lower == 'apple' %}{% set ns.r = ns.r + [service] %}{% endif %}
+    {% endfor %}
+    {{ ns.r }}
+  android_targets: "{{ notify_list | reject('in', apple_targets) | list }}"
+  # Live Activity tags allow only letters, numbers, - and _, up to 64 characters.
+  apple_tag: "{{ (_notification_tag | slugify)[:57] }}"
+  # Notices get their own tag, so ending the Live Activity can't remove them.
+  apple_notice_tag: "{{ apple_tag ~ '_notice' if _promote else apple_tag }}"
+  apple_url: "{{ map_url if map_url != '' else _notification_url }}"
+  # iOS has no alert_once, so the start of a cycle has to be worked out: the
+  # status just became active, or the gate opened for the first time since.
+  apple_cycle_start: >
+    {% if status_changed %}
+      {{ from_status not in ['unavailable', ''] and not from_in_active and not from_in_interrupted }}
+    {% elif trigger.id == 'gate_changed' and gate_open and trigger.from_state is not none %}
+      {{ as_timestamp(trigger.from_state.last_changed) | int <= cycle_start_ts }}
+    {% else %}
+      {{ false }}
+    {% endif %}
+  apple_alert: >
+    {{ (_start_alert and apple_cycle_start) or (_alert_on_state_change and status_changed) }}
+  # A Live Activity keeps the title it started with, so the status goes in the message.
+  apple_live_title: >
+    {{ _appliance_name if _promote else _appliance_name ~ ' ' ~ states(_status_sensor) | title }}
+  apple_live_message: >
+    {{ (states(_status_sensor) | title ~ ' · ' if _promote else '') ~ progress_label }}
+  apple_live_data: >
+    {% set d = {'tag': apple_tag,
+                'push': {'interruption-level': 'active', 'sound': 'default'} if apple_alert
+                        else {'interruption-level': 'passive', 'sound': 'none'}} %}
+    {% if apple_url != '' %}{% set d = dict(d, url=apple_url) %}{% endif %}
+    {% if _promote %}
+      {% set d = dict(d, live_update=true, silent=not apple_alert) %}
+      {% if _notification_icon != '' %}{% set d = dict(d, notification_icon=_notification_icon) %}{% endif %}
+      {% if has_time_data or has_ext_progress %}{% set d = dict(d, progress=progress_pct | int, progress_max=100) %}{% endif %}
+      {% if has_remaining_data %}{% set d = dict(d, chronometer=true, when=chrono_when) %}{% endif %}
+    {% elif _image_url != '' %}
+      {% set d = dict(d, image=_image_url) %}
+    {% endif %}
+    {{ d }}
+  apple_notice_data: >
+    {% set d = {'tag': apple_notice_tag, 'push': {'interruption-level': 'active', 'sound': 'default'}} %}
+    {% if apple_url != '' %}{% set d = dict(d, url=apple_url) %}{% endif %}
+    {% if map_actions | count > 0 %}{% set d = dict(d, actions=map_actions) %}{% endif %}
+    {{ d }}
+
 action:
   - choose:
 
@@ -891,7 +967,7 @@ action:
                     {{ in_active_state and gate_armed }}
               sequence:
                 - repeat:
-                    for_each: "{{ notify_list }}"
+                    for_each: "{{ android_targets }}"
                     sequence:
                       - action: "{{ repeat.item }}"
                         data:
@@ -924,6 +1000,15 @@ action:
                             clickAction: "{{ map_url if map_url != '' else _notification_url }}"
                             actions: "{{ map_actions }}"
                             image: "{{ _live_image_url }}"
+                - repeat:
+                    for_each: "{{ apple_targets }}"
+                    sequence:
+                      - action: "{{ repeat.item }}"
+                        data:
+                          title: "{{ apple_live_title }}"
+                          message: "{{ apple_live_message }}"
+                          data: "{{ apple_live_data }}"
+                        continue_on_error: true
             # Terminal: clear any stale notification left from before restart
             - conditions:
                 - condition: template
@@ -931,13 +1016,32 @@ action:
                     {{ in_terminal_state }}
               sequence:
                 - repeat:
-                    for_each: "{{ notify_list }}"
+                    for_each: "{{ android_targets }}"
                     sequence:
                       - action: "{{ repeat.item }}"
                         data:
                           message: clear_notification
                           data:
                             tag: "{{ _notification_tag }}"
+                - repeat:
+                    for_each: "{{ apple_targets }}"
+                    sequence:
+                      - action: "{{ repeat.item }}"
+                        data:
+                          message: clear_notification
+                          data:
+                            tag: "{{ apple_tag }}"
+                        continue_on_error: true
+                      - if:
+                          - condition: template
+                            value_template: "{{ _promote }}"
+                        then:
+                          - action: "{{ repeat.item }}"
+                            data:
+                              message: clear_notification
+                              data:
+                                tag: "{{ apple_notice_tag }}"
+                            continue_on_error: true
 
     # ── CASE 0b: Parked past the Park Timeout — close out the live update ──
     # Replaces the live notification (same tag) with a quiet, dismissable
@@ -950,7 +1054,7 @@ action:
                and (in_active_state or in_interrupted_state) }}
       sequence:
         - repeat:
-            for_each: "{{ notify_list }}"
+            for_each: "{{ android_targets }}"
             sequence:
               - action: "{{ repeat.item }}"
                 data:
@@ -967,6 +1071,26 @@ action:
                     notification_icon: "{{ _notification_icon }}"
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
                     actions: "{{ map_actions }}"
+        - repeat:
+            for_each: "{{ apple_targets }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ _promote }}"
+                then:
+                  - action: "{{ repeat.item }}"
+                    data:
+                      message: clear_notification
+                      data:
+                        tag: "{{ apple_tag }}"
+                    continue_on_error: true
+              - action: "{{ repeat.item }}"
+                data:
+                  title: "⏸️ {{ _appliance_name }} {{ states(_status_sensor) | title }}"
+                  message: "{{ park_text }}"
+                  data: >
+                    {{ dict(apple_notice_data, push={'interruption-level': 'passive', 'sound': 'none'}) }}
+                continue_on_error: true
 
     # ── CASE 1: Status changed to an active (running) state ──────────────
     # Also entered when the start gate opens while the status is already
@@ -979,7 +1103,7 @@ action:
                and gate_armed }}
       sequence:
         - repeat:
-            for_each: "{{ notify_list }}"
+            for_each: "{{ android_targets }}"
             sequence:
               - action: "{{ repeat.item }}"
                 data:
@@ -1002,6 +1126,26 @@ action:
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
                     actions: "{{ map_actions }}"
                     image: "{{ _live_image_url }}"
+        - repeat:
+            for_each: "{{ apple_targets }}"
+            sequence:
+              # Starting or resuming: remove the last done, paused or interrupted notice.
+              - if:
+                  - condition: template
+                    value_template: "{{ _promote and not (status_changed and from_in_active) }}"
+                then:
+                  - action: "{{ repeat.item }}"
+                    data:
+                      message: clear_notification
+                      data:
+                        tag: "{{ apple_notice_tag }}"
+                    continue_on_error: true
+              - action: "{{ repeat.item }}"
+                data:
+                  title: "{{ apple_live_title }}"
+                  message: "{{ apple_live_message }}"
+                  data: "{{ apple_live_data }}"
+                continue_on_error: true
 
     # ── CASE 2: Time sensor updated while active (keep body current) ──────
     - conditions:
@@ -1014,7 +1158,7 @@ action:
                and (_remaining_sensor != '' or _progress_sensor != '') }}
       sequence:
         - repeat:
-            for_each: "{{ notify_list }}"
+            for_each: "{{ android_targets }}"
             sequence:
               - action: "{{ repeat.item }}"
                 data:
@@ -1037,6 +1181,15 @@ action:
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
                     actions: "{{ map_actions }}"
                     image: "{{ _live_image_url }}"
+        - repeat:
+            for_each: "{{ apple_targets }}"
+            sequence:
+              - action: "{{ repeat.item }}"
+                data:
+                  title: "{{ apple_live_title }}"
+                  message: "{{ apple_live_message }}"
+                  data: "{{ apple_live_data }}"
+                continue_on_error: true
 
     # ── CASE 3: Cycle interrupted / paused ────────────────────────────────
     - conditions:
@@ -1048,7 +1201,7 @@ action:
                and (from_in_active or from_in_interrupted) }}
       sequence:
         - repeat:
-            for_each: "{{ notify_list }}"
+            for_each: "{{ android_targets }}"
             sequence:
               - action: "{{ repeat.item }}"
                 data:
@@ -1065,6 +1218,26 @@ action:
                     clickAction: "{{ map_url if map_url != '' else _notification_url }}"
                     actions: "{{ map_actions }}"
                     image: "{{ _live_image_url }}"
+        - repeat:
+            for_each: "{{ apple_targets }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ _promote }}"
+                then:
+                  - action: "{{ repeat.item }}"
+                    data:
+                      message: clear_notification
+                      data:
+                        tag: "{{ apple_tag }}"
+                    continue_on_error: true
+              - action: "{{ repeat.item }}"
+                data:
+                  title: "{{ _appliance_name }} Interrupted"
+                  message: "Cycle paused or interrupted."
+                  data: >
+                    {{ apple_notice_data }}
+                continue_on_error: true
 
     # ── CASE 4: Terminal state (done / off / idle) ────────────────────────
     - conditions:
@@ -1091,7 +1264,7 @@ action:
                 - delay:
                     seconds: 3
                 - repeat:
-                    for_each: "{{ notify_list }}"
+                    for_each: "{{ android_targets }}"
                     sequence:
                       - action: "{{ repeat.item }}"
                         data:
@@ -1107,6 +1280,26 @@ action:
                                         'clickAction': map_url if map_url != '' else _notification_url,
                                         'image': _image_url} %}
                             {{ dict(d, actions=map_actions) if map_actions | count > 0 else d }}
+                - repeat:
+                    for_each: "{{ apple_targets }}"
+                    sequence:
+                      - if:
+                          - condition: template
+                            value_template: "{{ _promote }}"
+                        then:
+                          - action: "{{ repeat.item }}"
+                            data:
+                              message: clear_notification
+                              data:
+                                tag: "{{ apple_tag }}"
+                            continue_on_error: true
+                      - action: "{{ repeat.item }}"
+                        data:
+                          title: "✅ {{ _appliance_name }} Done!"
+                          message: "{{ done_text }}"
+                          data: >
+                            {{ dict(apple_notice_data, image=_image_url) if _image_url != '' else apple_notice_data }}
+                        continue_on_error: true
             # Silently clear when leaving a running/interrupted/ignore state
             # without a done notification (done disabled, arrived via ignore
             # state, or the gate never opened). Terminal -> terminal changes
@@ -1116,10 +1309,29 @@ action:
                   value_template: "{{ from_in_active or from_in_interrupted or from_in_ignore }}"
               sequence:
                 - repeat:
-                    for_each: "{{ notify_list }}"
+                    for_each: "{{ android_targets }}"
                     sequence:
                       - action: "{{ repeat.item }}"
                         data:
                           message: clear_notification
                           data:
                             tag: "{{ _notification_tag }}"
+                - repeat:
+                    for_each: "{{ apple_targets }}"
+                    sequence:
+                      - action: "{{ repeat.item }}"
+                        data:
+                          message: clear_notification
+                          data:
+                            tag: "{{ apple_tag }}"
+                        continue_on_error: true
+                      - if:
+                          - condition: template
+                            value_template: "{{ _promote }}"
+                        then:
+                          - action: "{{ repeat.item }}"
+                            data:
+                              message: clear_notification
+                              data:
+                                tag: "{{ apple_notice_tag }}"
+                            continue_on_error: true
