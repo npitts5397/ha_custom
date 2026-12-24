@@ -1,137 +1,665 @@
 blueprint:
-  name: Fan Timer Controller (MQTT) [DEPRECATED]
+  name: Fan Timer Controller
   domain: automation
   author: Nathaniel Pitts
   source_url: https://github.com/npitts5397/ha_custom/blob/main/blueprints/fan_timer_controller_mqtt.yaml
-  description: | 
-    **DEPRECATED:** no longer maintained. Use Fan Auto-Off Countdown instead:
-    https://github.com/npitts5397/ha_custom/blob/main/blueprints/fan_auto_off_countdown.yaml
-    Note that the taps are reversed there: the countdown starts whenever the fan turns on, and `up_double` skips it.
+  homeassistant:
+    min_version: "2024.10.0"
+  description: |
+    Turns a fan off after a countdown. Intended for Inovelli VZM35-SN / Blue series switches on Zigbee2MQTT, but any fan works. Create one automation per fan.
 
-    Sets a timer for a fan. Intended for use with Invelli VZM35-SN switches.
+    Button behavior, set by one input:
+      * Double tap for the timer (default) - `up_single` keeps the fan on with no auto-off, `up_double` turns it on and starts a fresh countdown.
+      * Single tap for the timer - `up_single` starts a fresh countdown, `up_double` turns the fan on with no auto-off.
+      * In both, "no auto-off" cancels a running countdown, and `down_single` (switch controlled) turns the fan off and cancels it.
 
-    Supported switch events:
-      * `up_single` - Fan is on (switch controlled) and timer is reset to 0.
-      * `up_double` - Fan is on (if not already, automation turns it on) and timer is set to `timeout_minutes`.
-      * `down_single` - Fan is off (switch controlled) and timer is reset to 0.
+    Some switches have their own auto-off timer (e.g. Inovelli AutoTimerOff), which can turn the fan off before the countdown ends. Select it under "Switch's built-in auto-off timer" to have it kept at 0, or set it to 0 yourself.
 
-    Prerequisites:
-      * Must have a `timer` helper configured for each automation. Values are set by the automation.
-      * The Spook integration is required for the `timer.set_duration` service.
+    To match the Fan Auto-Off Countdown blueprint: use "Single tap for the timer" and turn on "Also start the countdown when turned on from elsewhere".
+
+    All helpers are optional. Without them the automation keeps the countdown itself:
+      * No helpers - The countdown is lost if Home Assistant restarts or this automation is edited. The fan then stays on, unless "Also start the countdown when turned on from elsewhere" is enabled, in which case a full countdown starts again.
+      * Timer - The countdown can be shown on a dashboard. Enable "Restore" on the timer to keep it across restarts. A timer that runs out while Home Assistant is down can still be missed.
+      * Deadline (input_text) - Makes it restart-safe: a fan still on past its deadline is turned off when Home Assistant is back, and a turn-off that doesn't take is retried each minute. Also remembers a "no auto-off" tap across restarts.
+      * Auto-off time (input_number) - Lets the auto-off time be changed from a dashboard.
+
+    Do not share helpers between fans.
 
     Change log:
       #1.0.0 - HA-110 - Initial version.
       #1.0.1 - HA-110 - Turn on fan when `up_double` if not already on.
       #1.0.2 - HA-110 - Block circular triggering.
       #1.0.3 - Deprecated in favor of Fan Auto-Off Countdown. No functional changes.
+      #2.0.0 - No longer deprecated. Renamed from Fan Timer Controller (MQTT); the file name is unchanged. Adds the Fan Auto-Off Countdown features, a button behavior input, switch event entities and optional helpers. The MQTT topic input is deprecated in favor of the event entity, but still works. Existing automations keep working and keep their button behavior. Spook is no longer required. Turning the fan off from anywhere now cancels the countdown, and cancelling the timer by hand no longer turns the fan off.
 
-    Known issues:
-      * N/A
-
-    To do:
-      * explore setting autoOffTimer to have the switches directly control the timer. This _could_ allow for the
-        helper to be removed.
-      * consolidate to only use 'switches' or mqtt topics, don't _need_ to do both
-    
     Source repository: https://github.com/npitts5397/ha_custom
+  # Input keys are used by existing automations: don't rename or remove them, and give new inputs a default.
   input:
     switches:
       name: Fan
-      description: Required. The fan switch entity.
+      description: Required. The fan entity.
       selector:
         entity:
           domain: fan
           multiple: false
-    switch_0_topic:
-      name: Fan switch MQTT topic
-      description: Required. Device MQTT topic for the fan switch.
+    tap_event:
+      name: Switch tap event
+      description: >-
+        The switch's action event entity, needed for the button behavior. It must have "single"/"double" event types and a "button" attribute ("up"/"down").
+        Zigbee2MQTT only creates these when `experimental_event_entities` is enabled in its Home Assistant settings.
+      default: []
       selector:
-        text:
+        entity:
+          domain: event
     timeout_duration:
       name: Timeout duration
-      description: Optional. The period of time until automatically turning off the fan switch when `up_double` is pressed. Defaults to 30 minutes.
+      description: Time until the fan is turned off automatically. Ignored while an Auto-Off Time Helper is set. 0 means never.
       default:
         minutes: 30
       selector:
         duration:
           enable_day: false
-    timer_helper:
-      name: Timer Helper
-      description: Required. A timer helper used for this fan.
+    button_behavior:
+      name: Button behavior
+      description: What a tap up does. Tapping down always turns the fan off and cancels the countdown.
+      default: double_tap_timer
+      selector:
+        select:
+          options:
+            - label: "Single tap: on. Double tap: on with timer."
+              value: double_tap_timer
+            - label: "Single tap: on with timer. Double tap: on."
+              value: single_tap_timer
+    start_on_fan_on:
+      name: Also start the countdown when turned on from elsewhere
+      description: >-
+        Decides what happens when the fan is turned on without a tap on the switch, e.g. from a dashboard, by voice or by another automation.
+        On: the countdown starts, so the fan still turns off by itself.
+        Off: no countdown, so the fan runs until something turns it off.
+        Taps are not affected; they always follow the button behavior above.
+      default: false
+      selector:
+        boolean:
+    switch_auto_off:
+      name: Switch's built-in auto-off timer (optional)
+      description: >-
+        Stops the switch's own timer from turning the fan off before this automation's countdown ends.
+        Select the switch's auto-off number entity (e.g. Inovelli AutoTimerOff) and the automation keeps it at 0, which disables it.
+        If someone sets a time on the switch, it is copied to the Auto-Off Time Helper (when there is one) and the switch goes back to 0.
+        Leave blank if the switch has no such timer or it is already 0.
+      default: []
       selector:
         entity:
-          domain: timer
-mode: single
-trigger:
-  # trigger by fan switch action
-  - id: switch_0_action
-    platform: mqtt
-    topic: !input switch_0_topic
-    value_template: |
-      {%- if (value_json['action'] is defined) -%}
-        {%- if (value_json['action'] is not none) and (value_json['action'] | string != '') -%}
-          {{ 'action' }}
-        {%- endif -%}
-      {%- endif -%}
+          domain: number
+    helpers:
+      name: Helpers (optional)
+      icon: mdi:timer-outline
+      description: One set per fan. See the description for what is lost without them.
+      input:
+        timer_helper:
+          name: Timer Helper (optional)
+          description: Shows the countdown. Its duration is set by the automation.
+          default: []
+          selector:
+            entity:
+              domain: timer
+        deadline_helper:
+          name: Deadline Helper (optional)
+          description: input_text where the automation records the deadline (-1 while auto-off is overridden). Leave it empty and don't edit it.
+          default: []
+          selector:
+            entity:
+              domain: input_text
+        auto_off_time_helper:
+          name: Auto-Off Time Helper (optional)
+          description: input_number holding the auto-off time in seconds, used instead of the timeout duration. 0 means never.
+          default: []
+          selector:
+            entity:
+              domain: input_number
+    led_options:
+      name: LED Countdown (optional)
+      icon: mdi:led-strip-variant
+      collapsed: true
+      input:
+        led_device:
+          name: LED Switch (optional)
+          description: Zigbee2MQTT friendly name of the Inovelli Blue switch whose LED bar shows the countdown. Leave blank for no LED countdown. Needs the Fan LED Countdown script (scripts/fan_led_countdown.yaml in the source repository).
+          default: ""
+          selector:
+            text:
+        led_level:
+          name: LED Brightness Entity (optional)
+          description: Number entity with the switch's normal on-brightness (LedIntensityWhenOn). 50 is used when blank.
+          default: []
+          selector:
+            entity:
+              domain: number
+        led_script:
+          name: LED Countdown Script
+          description: Only used when an LED Switch is set.
+          default: script.fan_led_countdown
+          selector:
+            entity:
+              domain: script
+    deprecated:
+      name: Deprecated
+      icon: mdi:archive-outline
+      collapsed: true
+      input:
+        switch_0_topic:
+          name: Fan switch MQTT topic (deprecated)
+          description: Use the switch tap event instead. Still works, but will be removed in a future version. Ignored when a tap event is set.
+          default: ""
+          selector:
+            text:
+
+# Parallel, because without a timer helper a run stays alive for the whole countdown (the "holder" run).
+# Everything else finishes within seconds. A holder ends when it sees a fan_timer_controller event for its fan
+# from another run (events can arrive late, so it may also see the one it sent itself).
+mode: parallel
+max: 20
+trace:
+  stored_traces: 30
+
+trigger_variables:
+  mqtt_topic: !input switch_0_topic
+  in_tap: !input tap_event
+  in_timer: !input timer_helper
+
+triggers:
+  - id: mqtt_tap
+    trigger: mqtt
+    enabled: "{{ mqtt_topic != '' and in_tap is not string }}"
+    # Templated so that an empty topic passes validation.
+    topic: "{{ mqtt_topic if mqtt_topic != '' else 'fan_timer_controller/unused' }}"
+    value_template: "{{ 'action' if value_json is mapping and value_json.action | default('', true) | string != '' else '' }}"
     payload: action
-  # trigger by expired timer
-  - id: timer_expired
-    platform: state
-    entity_id:
-      - !input timer_helper
-    from: active
-    to: idle
+  - id: event_tap
+    trigger: state
+    entity_id: !input tap_event
+    not_from:
+      - unavailable
+    not_to:
+      - unavailable
+      - unknown
+    # Coming back from unavailable is not a tap.
+  - id: fan_on
+    trigger: state
+    entity_id: !input switches
+    from: "off"
+    to: "on"
+  - id: reconnect
+    trigger: state
+    entity_id: !input switches
+    from:
+      - unavailable
+      - unknown
+    to: "on"
+  - id: fan_off
+    trigger: state
+    entity_id: !input switches
+    to: "off"
+    # No from: a dropout (on -> unavailable) is not a turn-off, but unavailable -> off is.
+  - id: setting
+    trigger: state
+    entity_id: !input auto_off_time_helper
+    not_from:
+      - unavailable
+      - unknown
+    not_to:
+      - unavailable
+      - unknown
+  - id: switch_setting
+    trigger: state
+    entity_id: !input switch_auto_off
+    not_from:
+      - unavailable
+      - unknown
+    not_to:
+      - unavailable
+      - unknown
+  - id: refresh
+    trigger: time_pattern
+    minutes: /1
+  - id: start
+    trigger: homeassistant
+    event: start
+  - id: finished
+    trigger: event
+    enabled: "{{ in_timer is string and in_timer != '' }}"
+    event_type: timer.finished
+    event_data:
+      entity_id: !input timer_helper
+  - id: restart_request
+    trigger: event
+    event_type: fan_timer_controller
+    event_data:
+      fan: !input switches
+      command: restart
+    # Sent by a holder run when the auto-off time changed.
+
 variables:
-  event: >
-    {%- set event = '' -%}
-    {%- if trigger is defined -%}
-      {%- if trigger.payload_json is defined -%}
-        {%- if trigger.payload_json.action -%}
-          {%- set event = trigger.payload_json.action -%}
-        {%- endif -%}
-      {%- endif -%}
-    {%- endif -%}
-    {{ event }}
-  switches: !input switches
+  in_deadline: !input deadline_helper
+  in_setting: !input auto_off_time_helper
+  in_switch: !input switch_auto_off
+  in_level: !input led_level
   timeout_duration: !input timeout_duration
-  timer_helper: !input timer_helper
-condition: []
-action:
+  button_behavior: !input button_behavior
+  start_on: !input start_on_fan_on
+  f:
+    fan: !input switches
+    led: !input led_device
+    timer: "{{ in_timer if in_timer is string else '' }}"
+    deadline: "{{ in_deadline if in_deadline is string else '' }}"
+    setting: "{{ in_setting if in_setting is string else '' }}"
+    switch: "{{ in_switch if in_switch is string else '' }}"
+    level: "{{ in_level if in_level is string else '' }}"
+  tid: "{{ trigger.id | default('manual') }}"
+  tap: >-
+    {%- if tid == 'mqtt_tap' -%}
+      {{ trigger.payload_json.action }}
+    {%- elif tid == 'event_tap' -%}
+      {{ trigger.to_state.attributes.button | default('') }}_{{ trigger.to_state.attributes.event_type | default('') }}
+    {%- endif -%}
+  tap_action: >-
+    {%- set timer_tap = 'up_single' if button_behavior == 'single_tap_timer' else 'up_double' -%}
+    {{ {timer_tap: 'countdown', 'down_single': 'stop'}.get(tap, 'stay_on' if tap in ['up_single', 'up_double'] else 'ignore') }}
+  # Whether this setup uses holder runs: for the countdown (no timer), or to remember an override (no deadline helper).
+  uses_holder: "{{ f.timer == '' or (start_on and f.deadline == '') }}"
+
+conditions: []
+
+actions:
+  - alias: Ignore other button events
+    if:
+      - condition: template
+        value_template: "{{ tid in ['mqtt_tap', 'event_tap'] and tap_action == 'ignore' }}"
+    then:
+      - stop: Not a tap this automation acts on
+  - alias: Keep the switch's own timer at 0 (adopt a value set on the switch side first)
+    variables:
+      sw: "{{ (trigger.to_state.state if tid == 'switch_setting' else states(f.switch)) | int(0) if f.switch != '' else 0 }}"
+  - if:
+      - condition: template
+        value_template: "{{ sw > 0 }}"
+    then:
+      - if:
+          - condition: template
+            value_template: "{{ tid == 'switch_setting' and f.setting != '' }}"
+        then:
+          - action: input_number.set_value
+            target:
+              entity_id: "{{ f.setting }}"
+            data:
+              value: "{{ sw }}"
+            continue_on_error: true
+      - action: number.set_value
+        target:
+          entity_id: "{{ f.switch }}"
+        data:
+          value: "0"
+        continue_on_error: true
+  - alias: Let a tap that arrived together with this trigger (and other short runs) finish first
+    if:
+      - condition: template
+        value_template: >-
+          {{ (tid == 'fan_on' and (mqtt_topic != '' or in_tap is string))
+             or (uses_holder and tid in ['fan_on', 'reconnect', 'setting', 'refresh', 'start']) }}
+    then:
+      - delay:
+          seconds: 1
+  - variables:
+      run_id: "{{ context.id }}"
+      fan_state: "{{ states(f.fan) }}"
+      lvl: "{{ states(f.level) | int(50) if f.level != '' else 50 }}"
+      now_ts: "{{ now().timestamp() }}"
+      default_secs: >-
+        {%- set t = timeout_duration -%}
+        {%- if t is mapping -%}
+          {{ (t.days | default(0) | int(0) * 86400 + t.hours | default(0) | int(0) * 3600 + t.minutes | default(0) | int(0) * 60 + t.seconds | default(0) | int(0)) | int }}
+        {%- else -%}
+          {{ (t | string | as_timedelta).total_seconds() | int }}
+        {%- endif -%}
+      timer_on: "{{ f.timer != '' and is_state(f.timer, 'active') }}"
+      deadline: "{{ states(f.deadline) | int(0) if f.deadline != '' else 0 }}"
+      # The other live run is the holder, as everything else has finished by now.
+      held: "{{ uses_holder and state_attr(this.entity_id, 'current') | int(1) > 1 }}"
+  - variables:
+      secs: "{{ states(f.setting) | int(default_secs) if f.setting != '' else default_secs }}"
+      # Is a countdown in progress? With neither helper, a holder may also be an override.
+      running: "{{ timer_on if f.timer != '' else held }}"
+      override: "{{ deadline < 0 if f.deadline != '' else (f.timer != '' and held and not timer_on) }}"
+  - alias: Decide what to do
+    variables:
+      act: >-
+        {%- if tap_action == 'countdown' -%} {{ 'countdown' if secs > 0 else 'stop' }}
+        {%- elif tap_action in ['stay_on', 'stop'] -%} {{ tap_action }}
+        {%- elif tid == 'finished' and fan_state != 'off' -%} {{ 'nothing' if timer_on else 'turn_off' }}
+        {%- elif fan_state in ['unavailable', 'unknown'] -%} nothing
+        {%- elif fan_state != 'on' or secs <= 0 -%} stop
+        {%- elif tid == 'restart_request' -%} countdown
+        {%- elif override -%} nothing
+        {%- elif tid == 'fan_on' -%} {{ 'countdown' if start_on and (f.timer != '' or not held) else 'nothing' }}
+        {%- elif tid == 'setting' and f.timer == '' and f.deadline == '' and held -%} ask_holder
+        {%- elif tid == 'setting' -%} {{ 'countdown' if start_on or timer_on or deadline > now_ts else 'nothing' }}
+        {%- elif deadline > 0 and now_ts >= deadline -%} turn_off
+        {%- elif running -%} {{ 'tick' if f.timer != '' else 'nothing' }}
+        {%- elif tid in ['refresh', 'start', 'reconnect'] and deadline > now_ts -%} resume
+        {%- elif tid in ['refresh', 'start', 'reconnect'] and start_on -%} countdown
+        {%- else -%} nothing
+        {%- endif -%}
+  - alias: Make sure the fan is on (a single tap up already turned it on at the switch)
+    if:
+      - condition: template
+        value_template: "{{ fan_state != 'on' and (tap_action == 'countdown' or (tap == 'up_double' and tap_action == 'stay_on')) }}"
+    then:
+      - action: fan.turn_on
+        target:
+          entity_id: "{{ f.fan }}"
+        continue_on_error: true
+      - wait_template: "{{ is_state(f.fan, 'on') }}"
+        timeout:
+          seconds: 5
+  - alias: End the holder run, if any (it is replaced or no longer needed)
+    if:
+      - condition: template
+        value_template: "{{ held and act in ['countdown', 'resume', 'stay_on', 'stop'] }}"
+    then:
+      - event: fan_timer_controller
+        event_data:
+          fan: "{{ f.fan }}"
+          command: release
+          run_id: "{{ run_id }}"
   - choose:
-      # MQTT event for `up_single` and `down_single` to reset/cancel `timeout_helper`
-      - conditions: "{{ event == 'up_single' or event == 'down_single' }}"
+      - alias: Start a fresh countdown, or resume one from the recorded deadline
+        conditions:
+          - condition: template
+            value_template: "{{ act in ['countdown', 'resume'] }}"
         sequence:
-          - service: timer.cancel
-            target:
-              entity_id: "{{ timer_helper }}"
-          - service: timer.set_duration
-            data:
-              duration: 00:00:00
-            target:
-              entity_id: "{{ timer_helper }}"
-      # MQTT event for `up_double` to set and start timer
-      - conditions: "{{ event == 'up_double' }}"
-        sequence:
-          - if: "{{ states(switches) != 'on' }}"
+          - variables:
+              dur: "{{ secs if act == 'countdown' else [1, (deadline - now().timestamp()) | round(0, 'ceil') | int] | max }}"
+          - variables:
+              ends: "{{ now().timestamp() + dur }}"
+          - if:
+              - condition: template
+                value_template: "{{ f.timer != '' }}"
             then:
-              - service: fan.turn_on
+              - action: timer.start
                 target:
-                  entity_id: "{{ switches }}"
-          - service: timer.set_duration
-            data:
-              duration: "{{ timeout_duration }}"
-            target:
-              entity_id: "{{ timer_helper }}"
-          - service: timer.start
-            target:
-              entity_id:  "{{ timer_helper }}"
-      # Timer expired, turn off fan
-      - conditions: "{{ trigger.id == 'timer_expired' }}"
+                  entity_id: "{{ f.timer }}"
+                data:
+                  duration: "{{ dur }}"
+          - if:
+              - condition: template
+                value_template: "{{ f.deadline != '' and act == 'countdown' }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ f.deadline }}"
+                data:
+                  value: "{{ (as_timestamp(state_attr(f.timer, 'finishes_at'), ends) if f.timer != '' else ends) | int }}"
+          - if:
+              - condition: template
+                value_template: "{{ f.led != '' }}"
+            then:
+              - action: !input led_script
+                data:
+                  action: show
+                  led_device: "{{ f.led }}"
+                  level: "{{ lvl }}"
+                  remaining: "{{ dur }}"
+                  total: "{{ secs }}"
+                continue_on_error: true
+          - alias: "No timer helper: this run holds the countdown"
+            if:
+              - condition: template
+                value_template: "{{ f.timer == '' }}"
+            then:
+              - repeat:
+                  while:
+                    - condition: template
+                      value_template: "{{ ends - now().timestamp() > 0.2 }}"
+                  sequence:
+                    - variables:
+                        left: "{{ ends - now().timestamp() }}"
+                        # Seconds left at which the LED bar changes: each LED going dark, slow blink, fast blink, clear.
+                        next_led: >-
+                          {%- if f.led == '' -%} 0
+                          {%- else -%}
+                            {%- set marks = [secs / 7, secs * 2 / 7, secs * 3 / 7, secs * 4 / 7, secs * 5 / 7, secs * 6 / 7, 120, 60, 1] -%}
+                            {{ ([0] + marks | select('lt', left - 0.3) | list) | max }}
+                          {%- endif -%}
+                    - wait_for_trigger:
+                        - trigger: event
+                          event_type: fan_timer_controller
+                          event_data:
+                            fan: !input switches
+                            command: release
+                        - trigger: event
+                          event_type: fan_timer_controller
+                          event_data:
+                            fan: !input switches
+                            command: setting_changed
+                      timeout:
+                        seconds: "{{ [left - next_led, 0.1] | max }}"
+                    - if:
+                        - condition: template
+                          value_template: "{{ wait.trigger is not none and wait.trigger.event.data.run_id != run_id }}"
+                      then:
+                        - if:
+                            - condition: template
+                              value_template: "{{ wait.trigger.event.data.command == 'setting_changed' }}"
+                          then:
+                            - event: fan_timer_controller
+                              event_data:
+                                fan: "{{ f.fan }}"
+                                command: restart
+                        - stop: Countdown cancelled or restarted
+                    - if:
+                        - condition: template
+                          value_template: "{{ wait.trigger is none and next_led > 0 }}"
+                      then:
+                        # script.turn_on, so a release event isn't missed while the LEDs are drawn.
+                        - action: script.turn_on
+                          target:
+                            entity_id: !input led_script
+                          data:
+                            variables:
+                              action: "{{ 'clear' if next_led <= 1 else 'show' }}"
+                              led_device: "{{ f.led }}"
+                              level: "{{ lvl }}"
+                              remaining: "{{ next_led - 0.1 }}"
+                              total: "{{ secs }}"
+                          continue_on_error: true
+              - alias: Turn the fan off, unless the recorded deadline says otherwise
+                if:
+                  - condition: template
+                    value_template: "{{ f.deadline == '' or 0 < states(f.deadline) | int(0) <= now().timestamp() + 2 }}"
+                then:
+                  - action: fan.turn_off
+                    target:
+                      entity_id: "{{ f.fan }}"
+                    continue_on_error: true
+      - alias: "On without a timer: cancel the countdown until the next countdown tap or the fan turns off"
+        conditions:
+          - condition: template
+            value_template: "{{ act == 'stay_on' }}"
         sequence:
-          - service: fan.turn_off
+          - if:
+              - condition: template
+                value_template: "{{ f.timer != '' }}"
+            then:
+              - action: timer.cancel
+                target:
+                  entity_id: "{{ f.timer }}"
+          - if:
+              - condition: template
+                value_template: "{{ f.deadline != '' }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ f.deadline }}"
+                data:
+                  value: "-1"
+          - if:
+              - condition: template
+                value_template: "{{ f.led != '' }}"
+            then:
+              - action: !input led_script
+                data:
+                  action: clear
+                  led_device: "{{ f.led }}"
+                continue_on_error: true
+          - alias: "No deadline helper: this run holds the override, so nothing else starts a countdown"
+            if:
+              - condition: template
+                value_template: "{{ start_on and f.deadline == '' }}"
+            then:
+              - repeat:
+                  while:
+                    - condition: template
+                      value_template: "{{ true }}"
+                  sequence:
+                    - wait_for_trigger:
+                        - trigger: event
+                          event_type: fan_timer_controller
+                          event_data:
+                            fan: !input switches
+                            command: release
+                    - if:
+                        - condition: template
+                          value_template: "{{ wait.trigger.event.data.run_id != run_id }}"
+                      then:
+                        - stop: Override ended
+      - alias: "Fan off, or auto-off set to never: stop the countdown and forget the deadline"
+        conditions:
+          - condition: template
+            value_template: "{{ act == 'stop' }}"
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ f.timer != '' and (timer_on or tid != 'refresh') }}"
+            then:
+              - action: timer.cancel
+                target:
+                  entity_id: "{{ f.timer }}"
+          - if:
+              - condition: template
+                value_template: "{{ deadline != 0 }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ f.deadline }}"
+                data:
+                  value: ""
+          - if:
+              - condition: template
+                value_template: "{{ f.led != '' and (running or tid not in ['refresh', 'switch_setting']) }}"
+            then:
+              - action: !input led_script
+                data:
+                  action: clear
+                  led_device: "{{ f.led }}"
+                continue_on_error: true
+      - alias: "Countdown finished, or the deadline passed while HA was down / the fan was unreachable (retried each minute with a deadline helper)"
+        conditions:
+          - condition: template
+            value_template: "{{ act == 'turn_off' }}"
+        sequence:
+          - action: fan.turn_off
             target:
-              entity_id: "{{ switches }}"
-    default:
-  # wait 1 second to block circular triggering
-  - delay:
-      milliseconds: 500
+              entity_id: "{{ f.fan }}"
+            continue_on_error: true
+      - alias: "Auto-off time changed, no helpers: only the holder knows whether it is a countdown"
+        conditions:
+          - condition: template
+            value_template: "{{ act == 'ask_holder' }}"
+        sequence:
+          - event: fan_timer_controller
+            event_data:
+              fan: "{{ f.fan }}"
+              command: setting_changed
+              run_id: "{{ run_id }}"
+      - alias: "Timer running: keep the recorded deadline in step, redraw the LEDs every 5 min, and drain LEDs due in the next minute exactly on time"
+        conditions:
+          - condition: template
+            value_template: "{{ act == 'tick' }}"
+        sequence:
+          - variables:
+              finishes: "{{ state_attr(f.timer, 'finishes_at') }}"
+          - variables:
+              fin_ts: "{{ as_timestamp(finishes, 0) | int(0) }}"
+              left: "{{ (as_timestamp(finishes, 0) - now().timestamp()) | round(1) }}"
+              gap: "{{ secs / 7 }}"
+          - if:
+              - condition: template
+                value_template: "{{ f.deadline != '' and fin_ts > 0 and deadline != fin_ts and is_state(f.timer, 'active') }}"
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: "{{ f.deadline }}"
+                data:
+                  value: "{{ fin_ts }}"
+          - if:
+              - condition: template
+                value_template: "{{ f.led == '' or left <= 0 }}"
+            then:
+              - stop: No LEDs to update
+          - if:
+              - condition: template
+                value_template: "{{ tid != 'refresh' or now().minute % 5 == 0 }}"
+            then:
+              - action: !input led_script
+                data:
+                  action: show
+                  led_device: "{{ f.led }}"
+                  level: "{{ lvl }}"
+                  remaining: "{{ left }}"
+                  total: "{{ secs }}"
+                continue_on_error: true
+          # script.turn_on, so these waits (up to 60 s) don't keep this run alive.
+          - if:
+              - condition: template
+                value_template: "{{ left > gap and (gap <= 60 or left % gap <= 60) }}"
+            then:
+              - action: script.turn_on
+                target:
+                  entity_id: !input led_script
+                data:
+                  variables:
+                    action: step
+                    finishes: "{{ finishes }}"
+                    led_device: "{{ f.led }}"
+                    level: "{{ lvl }}"
+                    remaining: "{{ left }}"
+                    timer: "{{ f.timer }}"
+                    total: "{{ secs }}"
+          - alias: "Thresholds due within the next minute (2:00 slow blink, 1:00 fast blink, 0:01 clear ahead of turn-off)"
+            repeat:
+              for_each:
+                - at: 120
+                  effect: slow_blink
+                - at: 60
+                  effect: fast_blink
+                - at: 1
+                  effect: clear
+              sequence:
+                - if:
+                    - condition: template
+                      value_template: "{{ 0 < left - repeat.item.at <= 60 }}"
+                  then:
+                    - action: script.turn_on
+                      target:
+                        entity_id: !input led_script
+                      data:
+                        variables:
+                          action: blink
+                          effect: "{{ repeat.item.effect }}"
+                          wait: "{{ (left - repeat.item.at) | round(1) }}"
+                          finishes: "{{ finishes }}"
+                          led_device: "{{ f.led }}"
+                          level: "{{ lvl }}"
+                          remaining: "{{ left }}"
+                          timer: "{{ f.timer }}"
+                          total: "{{ secs }}"
